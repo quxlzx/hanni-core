@@ -203,7 +203,7 @@ def test_batch_scopes_idempotency_export_pairing_and_redaction(tmp_path):
         assert set(task['request']['context']['allowed_tools']) == set(BATCH_TOOLS)
         assert not {'local_write_file', 'execute_code', 'delegate_task', 'skill_save'} & set(BATCH_TOOLS)
         messages = [{'role': 'system', 'content': 'Hidden system prompt'}, {'role': 'user', 'content': 'Inspect endpoint'},
-                    {'role': 'assistant', 'content': None, 'reasoning_content': 'Private analysis', 'tool_calls': [{'id': 'ok', 'type': 'function', 'function': {'name': 'inspect', 'arguments': '{"password":"private-fixture-secret"}'}}]},
+                    {'role': 'assistant', 'content': None, 'reasoning_content': 'Private analysis', 'tool_calls': [{'id': 'ok', 'type': 'function', 'function': {'name': 'inspect', 'arguments': '{"password":"fixture-private-secret"}'}}]},
                     {'role': 'tool', 'tool_call_id': 'ok', 'content': '{"ok":true,"refresh_token":"fixture-refresh"}'},
                     {'role': 'assistant', 'tool_calls': [{'id': 'orphan', 'function': {'name': 'inspect', 'arguments': '{}'}}]},
                     {'role': 'assistant', 'content': '<think>Private reasoning</think>Health is ready.'}]
@@ -211,7 +211,7 @@ def test_batch_scopes_idempotency_export_pairing_and_redaction(tmp_path):
         row = trajectory(store, key)
         assert [m['role'] for m in row['messages']] == ['user', 'assistant', 'tool', 'assistant']
         serialized = json.dumps(row)
-        assert not any(secret in serialized for secret in ('Hidden system prompt', 'Private reasoning', 'Private analysis', 'private-fixture-secret', 'fixture-refresh', 'orphan'))
+        assert not any(secret in serialized for secret in ('Hidden system prompt', 'Private reasoning', 'Private analysis', 'fixture-private-secret', 'fixture-refresh', 'orphan'))
         assert row['reward'] is None and row['verified_success'] is False
         assert training.export(batch['id'])['count'] == 1
         assert 'conversations' in json.loads(training.export(batch['id'], 'sharegpt')['content'])
