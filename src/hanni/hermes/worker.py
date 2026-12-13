@@ -82,7 +82,7 @@ def discover(catalog, *, on_error=None):
     from .catalog import Catalog
     from .catalog import connection_hash
     catalog_path = Path.home()/'hanni-hermes-bridge/state/catalog.sqlite3'
-    observations = Catalog(catalog_path) if catalog_path.exists() else None
+    observations = None  # Opened only when there is actually something to observe.
     for item in catalog['entries']:
         if not item['enabled'] or item['deleted']:
             continue
@@ -94,7 +94,9 @@ def discover(catalog, *, on_error=None):
             if on_error:
                 on_error(item['name'], type(exc).__name__)
             continue
-        if observations:
+        if catalog_path.exists():
+            if observations is None:
+                observations = Catalog(catalog_path)
             observations.observe(item['name'], definitions)
         for raw in definitions:
             tools.append({'name': 'remote_'+digest([item['name'], raw['name']])[:24], 'target': 'karina',

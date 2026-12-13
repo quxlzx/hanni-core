@@ -1,0 +1,22 @@
+{
+  "source": "capability_coverage_v4.jsonl",
+  "target": "capability_coverage_v5.jsonl",
+  "source_sha256": "436be43fa50c6e5c78e638eff91ba2f20ccc0dd9139c824bad56ea7fe86e306c",
+  "target_sha256": "1ffc9acd5a897929dd16e33fddde878370e297949a766542b92f1d80344dfb43",
+  "added_case_ids": [
+    "COV-TEAMS-CHANNEL_MESSAGES-01",
+    "COV-TEAMS-CHANNEL_MESSAGES-02",
+    "COV-TEAMS-CHANNELS-01",
+    "COV-TEAMS-CHANNELS-02",
+    "COV-TEAMS-CHAT_MESSAGES-01",
+    "COV-TEAMS-CHAT_MESSAGES-02",
+    "COV-TEAMS-CHATS-01",
+    "COV-TEAMS-CHATS-02",
+    "COV-TEAMS-REPLIES-01",
+    "COV-TEAMS-REPLIES-02",
+    "COV-TEAMS-TEAMS-01",
+    "COV-TEAMS-TEAMS-02"
+  ],
+  "preserved_source_bytes": 183672,
+  "reason": "Two independent synthetic probes for each of the six teams.* capabilities registered in the model-facing registry (175 to 181 registered). Historical v1-v4 cases and oracles remain byte-identical."
+}

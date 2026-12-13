@@ -44,7 +44,24 @@ def commands(tmp_path, monkeypatch):
     }.get(path, {'state': 'cancelled'}))
     service = ChatCommands(server, proxy=proxy)
     service.interaction = state
+    # Mirror DashboardServer ordering (server.py): chat_commands first, then
+    # LearningControls, whose engine reads chat_commands.native_model. Without
+    # this wiring /refine, /journey and /curator honestly report 'Learning
+    # controls are unavailable.' The maintenance monitor thread is not started,
+    # so only explicit test actions create learning reviews.
+    from hanni.dashboard.features import RequestLedger
+    from hanni.dashboard.learning import LearningControls
+    from hanni.native.learning import LearningReview
+    server.chat_commands = service
+    learning = LearningControls.__new__(LearningControls)
+    learning.server, learning.features = server, server.features
+    learning.features.learning_controls = learning
+    learning.ledger = RequestLedger()
+    learning.engine = LearningReview(server.features.root, hub, memory_store=server.features.memory_store,
+                                     model_loader=service.native_model)
+    server.learning = learning
     yield service
+    learning.close()
     hub.close()
     hub.db.close()
 
@@ -324,6 +341,7 @@ def test_retry_worker_has_no_executable_tools_even_if_model_invents_call(tmp_pat
     try:
         with patch.object(worker, 'NativeClient', return_value=client), \
              patch.object(worker, 'load_model', return_value={'context_length': 65536}), \
+             patch.object(worker, 'discover', return_value=[]), \
              patch('hanni.native.mcp_client.discover', return_value=[]), \
              patch.object(worker, 'execute_local') as execute:
             worker.run(store.path, task['id'], {'entries': []})

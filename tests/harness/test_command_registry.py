@@ -8,10 +8,23 @@ from hanni.dashboard.commands import CATALOG
 from tests.unit.test_chat_commands import commands, command
 
 NAMES = [row['name'][1:] for row in CATALOG]
-EXPECTED = set('help new history resume retry undo stop status context compress model reasoning voice wake mute memory remember forget tools connections today calendar remind tasks search screen clipboard hermes jobs approve deny reload-mcp schedule'.split())
+EXPECTED = set('help new history resume retry undo stop status context compress refine journey curator model reasoning voice wake mute memory remember forget tools connections today calendar remind tasks search screen clipboard hermes jobs approve deny reload-mcp schedule'.split())
 REQUIRED = set('resume voice wake mute remember forget remind search hermes approve deny'.split())
 NO_ARGUMENT = set('help new retry undo stop status context tools connections today reload-mcp'.split())
-FREE_TEXT = set('history compress memory remember search screen clipboard hermes'.split())
+FREE_TEXT = set('history compress refine memory remember search screen clipboard hermes'.split())
+LEARNING = {'refine', 'journey', 'curator'}
+
+
+def finish_learning_reviews(engine):
+    """Join the real learning-review worker so final state is observable without polling sleeps."""
+    for review in engine.runs():
+        if review['state'] != 'running':
+            continue
+        with engine.lock:
+            worker = engine.workers.get(review['id'])
+        if worker:
+            worker[0].join(timeout=10)
+            assert not worker[0].is_alive(), f'Learning review {review["id"]} did not finish.'
 
 
 def test_registry_and_semantic_cases_cannot_drift():
@@ -67,11 +80,30 @@ def test_valid_command_selects_handler_and_changes_observable_state(harness, nam
         assert len(service.hub.snapshot()['messages']) == len(old_messages)
     elif name == 'search':
         assert 'https://source.fixture.invalid/report' in result['message']
+    elif name == 'refine':
+        # The real engine snapshots completed messages, stages a review row, and
+        # its actual worker thread finishes with schema-valid zero proposals.
+        review = result['learning']
+        assert review['state'] == 'running' and review['purpose'] == 'refine'
+        engine = service.server.learning.engine
+        finish_learning_reviews(engine)
+        stored = next(r for r in engine.runs() if r['id'] == review['id'])
+        assert stored['state'] == 'complete' and '0 skill proposal(s)' in stored['result']['message']
+        assert engine.source(review['id'])['focus'] == h.args['refine']
+    elif name == 'journey':
+        assert 'Saved instructions and personal notes; model weights are unchanged.' in result['message']
+        assert 'I prefer concise report summaries' in result['message']
+        assert not service.server.learning.engine.runs()
+    elif name == 'curator':
+        assert result['learning'] == {'changes': [], 'dry_run': True, 'deletes': 0}
+        assert not service.server.learning.engine.runs()
     elif name in {'screen', 'clipboard'}:
         assert not h.model.requests[-1].get('tools')
         assert service.server.features.memory_store().count() == old_memory
     # Read-only commands cannot turn a source/model sentence into a write.
-    if name in {'help', 'history', 'status', 'context', 'model', 'memory', 'tools', 'connections', 'today', 'calendar', 'search', 'screen', 'clipboard', 'jobs'}:
+    # Learning commands have their own write gate (proposals require owner
+    # review) and are asserted separately above.
+    if name not in LEARNING and name in {'help', 'history', 'status', 'context', 'model', 'memory', 'tools', 'connections', 'today', 'calendar', 'search', 'screen', 'clipboard', 'jobs'}:
         assert all(request[0] == 'GET' for request in h.calendar.requests)
         assert h.bridge.store.action(h.action['id'])['state'] == 'pending'
 
@@ -103,6 +135,25 @@ def test_unicode_is_data_or_an_explicit_argument_error(harness, name):
 
 def h_pending(harness):
     return harness.bridge.store.action(harness.action['id'])['state']
+
+
+@pytest.mark.parametrize('name', sorted(LEARNING))
+def test_learning_argument_contracts_reject_invalid_usage(harness, name):
+    # /refine takes any free-text focus, /journey accepts nothing, /curator
+    # accepts only '', dry-run or consolidate. Contracts must not drift silently.
+    if name == 'refine':
+        assert harness.invoke('/refine endpoint troubleshooting')['ok']
+    elif name == 'journey':
+        result = harness.invoke('/journey now')
+        assert not result['ok'] and 'does not accept arguments' in result['message']
+    else:
+        for argument in ('dry-run', 'consolidate'):
+            result = harness.invoke('/curator ' + argument)
+            assert result['ok'], (argument, result)
+        invalid = harness.invoke('/curator perhaps')
+        assert not invalid['ok'] and 'dry-run/consolidate' in invalid['message']
+    finish_learning_reviews(harness.service.server.learning.engine)
+    assert h_pending(harness) == 'pending'
 
 
 @pytest.mark.parametrize('name', NAMES)
