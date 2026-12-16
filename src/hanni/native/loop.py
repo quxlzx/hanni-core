@@ -16,8 +16,18 @@ import time
 import uuid
 from typing import Any, Callable
 
-from .compact import compact, ContextOverflow
+from .compact import compact, ContextOverflow, estimate_tokens
 from .runtime import error_receipt
+
+
+class CheckpointStorage(Exception):
+    """The durable store refused an otherwise valid checkpoint payload.
+
+    Distinct from a terminal write refusal (which surfaces as a stop): this
+    is a storage fault, and a run must never be reported as cancelled —
+    let alone successful — when its progress could not be persisted.
+    """
+
 
 THINK_BLOCK = re.compile(r"<think>.*?</think>", re.S)
 
@@ -27,11 +37,29 @@ def estimate_schema_tokens(schemas):
 
 
 def _valid_schema_menu(menu):
-    """A staged replacement menu must be a non-empty list of real schemas."""
-    return (isinstance(menu, list) and bool(menu) and all(
-        isinstance(entry, dict) and isinstance(entry.get('function'), dict)
-        and isinstance(entry['function'].get('name'), str) and entry['function'].get('name')
-        for entry in menu))
+    """A staged replacement menu must be a non-empty list of provider-shaped
+    schemas: unique named functions with object parameter schemas."""
+    if not isinstance(menu, list) or not menu:
+        return False
+    names: set = set()
+    for entry in menu:
+        if not isinstance(entry, dict) or entry.get('type') != 'function':
+            return False
+        fn = entry.get('function')
+        if not isinstance(fn, dict):
+            return False
+        name = fn.get('name')
+        if not isinstance(name, str) or not name or name in names:
+            return False
+        names.add(name)
+        if not isinstance(fn.get('description', ''), str):
+            return False
+        params = fn.get('parameters')
+        if (not isinstance(params, dict) or params.get('type') != 'object'
+                or not isinstance(params.get('properties', {}), dict)
+                or not isinstance(params.get('required', []), list)):
+            return False
+    return True
 
 
 def validate_completion(reply, *, allow_tools=True):
@@ -151,13 +179,22 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 on_checkpoint({'messages': messages, 'iterations': iterations,
                                'stats': dict(stats), 'goal': user_message[:8000]})
             except (ValueError, KeyError) as exc:
-                # The durable store refused the write: the task is terminal
-                # and this worker has lost the right to persist. Stop on it;
-                # the last accepted checkpoint and receipts remain intact.
-                nonlocal stop_reason, interrupted
+                from hanni.hermes.state import CheckpointRefused
+                nonlocal stop_reason, interrupted, failure
+                if isinstance(exc, CheckpointRefused):
+                    # The durable store refused the write because the task is
+                    # terminal: this worker has lost the right to persist. Stop
+                    # on it; the last accepted checkpoint and receipts survive.
+                    interrupted = True
+                    stop_reason = 'cancelled'
+                    raise InterruptedError('Checkpoint refused; task is terminal.') from exc
+                # The payload was valid but the store could not accept it
+                # (oversized journal, schema drift): a storage fault, never a
+                # cancellation and never a success.
                 interrupted = True
-                stop_reason = 'cancelled'
-                raise InterruptedError('Checkpoint refused; task is terminal.') from exc
+                stop_reason = 'storage_failure'
+                failure = error_receipt(exc)
+                raise CheckpointStorage('Progress could not be persisted.') from exc
 
     # Internal operation IDs are separate from the provider's correlation IDs:
     # two distinct proposals can never share one durable action identity, and
@@ -282,8 +319,11 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         publish()
         if on_event:
             on_event('Model response received.')
-    checkpoint()
-    for iteration in range(max_iterations):
+    try:
+        checkpoint()
+    except (InterruptedError, CheckpointStorage):
+        pass  # flags already recorded below; the loop body is skipped
+    for iteration in range(0 if stop_reason else max_iterations):
         iterations = iteration + 1
         if on_event:
             on_event(f"native loop: request {iterations}/{max_iterations}")
@@ -306,9 +346,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                                    max_tokens=max(256, context_budget_base - schema_cost),
                                    task_anchor=task_anchor or user_message)
                 # Compaction floors at 256 tokens regardless of the remainder;
-                # recheck the combined estimate immediately before dispatch so
-                # no request can exceed the budget the caller actually gave.
-                request_estimate = schema_cost + len(json.dumps(messages, ensure_ascii=False)) // 4
+                # recheck the combined estimate with the SAME estimator the
+                # compactor uses, immediately before dispatch, so no request
+                # can exceed the budget the caller actually gave.
+                request_estimate = schema_cost + estimate_tokens(messages)
                 if request_estimate > context_budget_base:
                     raise ContextOverflow(
                         f'Request estimates {request_estimate} tokens and exceeds the '
@@ -325,7 +366,8 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             check_active()
         except Exception as exc:
             interrupted = True
-            stop_reason = ('cancelled' if isinstance(exc, InterruptedError) else
+            stop_reason = ('storage_failure' if isinstance(exc, CheckpointStorage) else
+                           'cancelled' if isinstance(exc, InterruptedError) else
                            'context_overflow' if isinstance(exc, ContextOverflow) else
                            'time_budget' if time.monotonic() - started >= budget_seconds else 'provider_failure')
             failure = error_receipt(exc)
@@ -340,7 +382,15 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             try:
                 checkpoint()
             except InterruptedError:
-                pass  # write right lost; stop_reason already records the stop
+                # Cancellation won the turn: the uncommitted answer is
+                # discarded, the structured cancelled result takes its place,
+                # and provider finish metadata cannot displace the stop.
+                stop_reason = 'cancelled'
+                interrupted = True
+                final = ''
+                break
+            except CheckpointStorage:
+                break  # storage fault already recorded by checkpoint()
             finish_reason(reply)
             break
         # normalize an assistant turn that carries both prose and calls;
@@ -361,7 +411,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         enriched = []
         for index, call in enumerate(calls):
             entry = dict(call, id=call.get("id") or fresh_call_id(index))
-            correlation = (entry["id"], entry["function"]["name"], entry["function"]["arguments"])
+            # Normalize the proposal once before any lookup: a provider may
+            # omit an empty arguments object, and the operation-ID correlation
+            # must see the same default the executor uses, never a raw index.
+            fn = dict(entry.get("function") or {})
+            if not fn.get("arguments"):
+                fn["arguments"] = "{}"
+            entry["function"] = fn
+            correlation = (entry["id"], fn["name"], fn["arguments"])
             op = op_for_call.get(correlation)
             if op is None:
                 op = f"op-{run_nonce}-{op_sequence}"
@@ -440,11 +497,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             checkpoint()
         except InterruptedError:
             pass  # write right lost; the terminal receipt already stands
+        except CheckpointStorage:
+            break  # storage fault recorded by checkpoint(); never pretend success
         if stop_reason:
             break
     else:
-        interrupted = True
-        stop_reason = 'iteration_limit'
+        if not stop_reason:
+            interrupted = True
+            stop_reason = 'iteration_limit'
     if not final and stop_reason in (None, 'iteration_limit'):
         # Budget exhausted: force one claim-only turn so the human always
         # gets an answer summarizing what was learned or why it stalled.
@@ -473,7 +533,9 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             checkpoint()
             finish_reason(reply)
         except Exception as exc:
-            if isinstance(exc, InterruptedError) or (cancelled and cancelled()):
+            if isinstance(exc, CheckpointStorage):
+                stop_reason = 'storage_failure'
+            elif isinstance(exc, InterruptedError) or (cancelled and cancelled()):
                 stop_reason = 'cancelled'
             elif isinstance(exc, ContextOverflow):
                 stop_reason = 'context_overflow'
@@ -488,7 +550,8 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                  'time_budget': 'Task time limit reached. Review saved receipts before continuing.',
                  'context_overflow': 'The protected task context exceeds the model budget. Reduce the input or increase the configured context.',
                  'provider_failure': 'The inference provider failed. Progress and action receipts were saved; no completed actions were replayed.',
-                 'iteration_limit': 'The iteration limit was reached. Review saved progress before continuing.'}.get(stop_reason, 'Task interrupted.')
+                 'iteration_limit': 'The iteration limit was reached. Review saved progress before continuing.',
+                 'storage_failure': 'Progress could not be persisted; the last valid checkpoint and receipts were preserved. This run is not a success — review storage before retrying.'}.get(stop_reason, 'Task interrupted.')
         if failure and stop_reason == 'provider_failure':
             final += '\nProvider error: ' + str(failure.get('error') or '')[:300]
     stats['elapsed_seconds'] = max(0, time.monotonic() - started)

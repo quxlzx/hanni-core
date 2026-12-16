@@ -226,6 +226,65 @@ def test_h22_missing_saved_result_explains_incompatibility_instead_of_crashing()
         pytest.fail('missing recorded evidence must be rejected, not accepted')
 
 
+def test_h28_missing_menu_fingerprint_cannot_be_rescored():
+    case, previous = _prior_row()
+    stripped = copy.deepcopy(previous)
+    stripped['results'][0].pop('menu_fingerprint')
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], stripped)
+    assert 'menu fingerprint' in str(exc.value)
+
+
+def test_h29_second_result_for_one_call_is_rejected():
+    case, previous = _prior_row()
+    extra = copy.deepcopy(previous)
+    transcript = extra['results'][0]['transcript']
+    for index, message in enumerate(transcript):
+        if message.get('role') == 'tool':
+            duplicate = dict(message, content=json.dumps({'ok': True, 'busy': True}))
+            transcript.insert(index + 1, duplicate)
+            break
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], extra)
+    assert 'without an unanswered preceding call' in str(exc.value)
+
+
+def test_h29_renamed_tool_message_is_rejected():
+    case, previous = _prior_row()
+    renamed = copy.deepcopy(previous)
+    for message in renamed['results'][0]['transcript']:
+        if message.get('role') == 'tool':
+            message['name'] = 'hanni__weather__now'
+            break
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], renamed)
+    assert 'names' in str(exc.value) and 'asked for' in str(exc.value)
+
+
+def test_h29_result_moved_before_its_call_is_rejected():
+    case, previous = _prior_row()
+    moved = copy.deepcopy(previous)
+    transcript = moved['results'][0]['transcript']
+    assistant_at = next(i for i, m in enumerate(transcript) if m.get('tool_calls'))
+    tool_at = next(i for i, m in enumerate(transcript) if m.get('role') == 'tool')
+    transcript[tool_at], transcript[assistant_at] = transcript[assistant_at], transcript[tool_at]
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], moved)
+    assert 'without an unanswered preceding call' in str(exc.value)
+
+
+def test_h29_control_two_parallel_calls_in_one_batch_rescore_fine():
+    case = scenario('DIAG-002')
+    model = ScriptedModel([call('system.performance'), call('process.top_cpu'),
+                           ModelTurn('Python is using 88% CPU; overall CPU is 97%, so it is the visible bottleneck.')])
+    original = evaluate_scenario(build_default_host(), model, case)
+    assert original['passed']
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0}, 'results': [copy.deepcopy(original)]}
+    out = rescore_saved_report(build_default_host(), [case], previous)
+    assert out['results'][0]['corrected_passed'] is True
+
+
 # ---------------------------------------------------------------- H09
 
 def _prior_row(case_id='CAL-001'):

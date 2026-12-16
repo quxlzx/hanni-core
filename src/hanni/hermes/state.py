@@ -21,6 +21,15 @@ class Conflict(ValueError):
     pass
 
 
+class CheckpointRefused(Conflict):
+    """A checkpoint write was refused because the task is already terminal.
+
+    Distinct from invalid checkpoint data (a plain ValueError): this refusal
+    means the writer lost the right to persist, and callers should stop and
+    preserve the last valid checkpoint rather than retry or re-report state.
+    """
+
+
 class TaskStore:
     def __init__(self, path, *, recover=False):
         self.path = Path(path)
@@ -261,7 +270,7 @@ class TaskStore:
             if row is None:
                 raise KeyError('Task not found.')
             if row[0] in TERMINAL:
-                raise Conflict(f'Task is {row[0]}; checkpoint write refused to protect the last valid checkpoint.')
+                raise CheckpointRefused(f'Task is {row[0]}; checkpoint write refused to protect the last valid checkpoint.')
             self.db.execute('INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)', (task_id, wire, time.time()))
 
     def background_results(self, task_id):

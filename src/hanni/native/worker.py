@@ -260,7 +260,7 @@ def run(db_path, task_id, catalog):
         # required — a claims-only answer is reviewable on its own. A budget
         # interruption is still reviewable when the forced final turn produced
         # an answer; the human sees the answer plus the interruption event.
-        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow'} and bool(claims.strip()) and (
+        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow', 'storage_failure'} and bool(claims.strip()) and (
             not result["interrupted"] or bool(actions))
         if completed and not regenerate_only and not cancelled():
             read_names = [a['arguments'].get('name') for a in actions if a['spec']['name'] == 'skill_read'

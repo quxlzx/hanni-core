@@ -650,19 +650,38 @@ class _SavedModelReplay:
 def _saved_pairing_problem(prior):
     """Pair transcript calls with tool messages and recorded results first.
 
-    Order, wire names, call IDs, counts and result content must agree
-    before any stored observation is reused; missing or conflicting data
-    returns a human-readable reason naming the first mismatched field.
+    A sequential scan tracks outstanding calls within the transcript: every
+    tool result must answer a preceding call exactly once, by ID and (when
+    present) tool name; results before their call, duplicate results and
+    renamed tools are rejected. Parallel calls may finish in either order.
+    Recorded results are then consumed in call order and must match the
+    carried content. The first mismatch is returned with a named reason.
     """
     transcript_calls = []  # (call_id, wire_name) in transcript order
-    tool_messages: dict = {}
+    pending: dict = {}     # call_id -> [wire_name, ...] awaiting their results
+    results_by_id: dict = {}
     for message in prior.get('transcript', ()):
         role = message.get('role')
         if role == 'assistant':
             for raw in message.get('tool_calls', ()):
-                transcript_calls.append((raw.get('id'), (raw.get('function') or {}).get('name')))
+                call_id = raw.get('id')
+                wire = (raw.get('function') or {}).get('name')
+                transcript_calls.append((call_id, wire))
+                pending.setdefault(call_id, []).append(wire)
         elif role == 'tool':
-            tool_messages.setdefault(message.get('tool_call_id'), []).append(message)
+            call_id = message.get('tool_call_id')
+            if not pending.get(call_id):
+                return (f'tool result {call_id!r} appears without an unanswered preceding '
+                        'call (moved, duplicated or invented)')
+            wire_expected = pending[call_id].pop(0)
+            name = message.get('name')
+            if name is not None and name != wire_expected:
+                return (f'tool result {call_id!r} names {name!r} but the call asked for '
+                        f'{wire_expected!r}')
+            results_by_id.setdefault(call_id, []).append(message)
+    if any(pending[call_id] for call_id in pending):
+        missing = next(call_id for call_id in pending if pending[call_id])
+        return f'call {missing!r} has no tool message carrying its result'
     recorded = prior.get('calls', [])
     if len(transcript_calls) != len(recorded):
         return (f'transcript advertises {len(transcript_calls)} tool calls '
@@ -675,12 +694,11 @@ def _saved_pairing_problem(prior):
         if not isinstance(entry.get('result'), dict):
             return f'call {index} ({wire}) is missing its recorded result'
         take = consumed.get(call_id, 0)
-        candidates = tool_messages.get(call_id, ())
-        if take >= len(candidates):
+        if take >= len(results_by_id.get(call_id, ())):
             return f'call {index} ({wire}) has no tool message carrying its result'
         consumed[call_id] = take + 1
         try:
-            carried = json.loads(candidates[take].get('content'))
+            carried = json.loads(results_by_id[call_id][take].get('content'))
         except (TypeError, ValueError):
             return f'call {index} ({wire}) has an unreadable tool message'
         if json.dumps(carried, sort_keys=True, default=str) != json.dumps(entry['result'], sort_keys=True, default=str):
@@ -736,13 +754,15 @@ def rescore_saved_report(host, cases, previous):
                                 max_rounds=previous.get('max_tool_rounds', 3),
                                 max_calls=previous.get('max_tool_calls_per_case', 8),
                                 replay_results=[call['result'] for call in prior['calls']])
-        if prior.get('menu_fingerprint'):
-            if not str(prior['menu_fingerprint']).startswith(MENU_FINGERPRINT_FORMAT + ':'):
-                raise ValueError(f"{case['id']}: saved menu fingerprint predates {MENU_FINGERPRINT_FORMAT} "
-                                 'and cannot prove the advertised schemas were unchanged — rerun the trial')
-            if prior['menu_fingerprint'] != new['menu_fingerprint']:
-                raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
-                                 'the replay no longer reflects what the model saw')
+        if not prior.get('menu_fingerprint'):
+            raise ValueError(f"{case['id']}: saved trial carries no menu fingerprint evidence; "
+                             'rerun the trial before rescoring it')
+        if not str(prior['menu_fingerprint']).startswith(MENU_FINGERPRINT_FORMAT + ':'):
+            raise ValueError(f"{case['id']}: saved menu fingerprint predates {MENU_FINGERPRINT_FORMAT} "
+                             'and cannot prove the advertised schemas were unchanged — rerun the trial')
+        if prior['menu_fingerprint'] != new['menu_fingerprint']:
+            raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
+                             'the replay no longer reflects what the model saw')
         mismatch = _replay_mismatch(prior['calls'], new['calls'])
         if mismatch or new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
             raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly"
