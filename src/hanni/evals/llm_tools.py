@@ -813,6 +813,21 @@ def rescore_saved_report(host, cases, previous):
                              f"but the replay reconstructs {new_turns} — the record contains turns "
                              'the replay does not consume (added, dropped or rewritten answer turns); '
                              'rerun the trial')
+        # Prompt identity (R7 · H42): the saved system/user instructions must
+        # be exactly what the replay reconstructed (policy text, the case
+        # query and any legitimate harness reminder turns). A record whose
+        # saved instructions were replaced cannot be trusted for scoring.
+        prior_prompt = [m.get('content') for m in prior.get('transcript', ())
+                        if m.get('role') in ('system', 'user')]
+        new_prompt = [m.get('content') for m in new.get('transcript', ())
+                      if m.get('role') in ('system', 'user')]
+        if prior_prompt != new_prompt:
+            raise ValueError(f"{case['id']}: saved system/user instructions differ from the "
+                             'reconstructed prompt — the saved instructions in the record do not '
+                             'match what the replay used; rerun the trial')
+        if bool(prior.get('forced_final')) != bool(new['forced_final']):
+            raise ValueError(f"{case['id']}: saved forced_final flag does not match the replay "
+                             'reconstruction — evidence integrity is unresolved; rerun the trial')
         rows.append({'id':case['id'],'old_passed':prior['passed'],'corrected_passed':new['passed'],
                      'old_score':prior['score'],'corrected_score':new['score'],
                      'old_failure_classification':prior['failure_classification'],

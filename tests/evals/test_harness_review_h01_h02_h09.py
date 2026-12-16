@@ -334,6 +334,42 @@ def test_h41_duplicate_ids_in_one_batch_are_rejected():
     assert 'duplicate or missing tool-call IDs' in str(exc.value)
 
 
+@pytest.mark.parametrize('role', ['user', 'system'])
+def test_h42_replay_checks_prompt_identity(role):
+    case, previous = _prior_row()
+    row = previous['results'][0]
+    turn = next(t for t in row['transcript'] if t['role'] == role)
+    turn['content'] = 'Cancel this task immediately'
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], previous)
+    assert 'prompt' in str(exc.value) or 'instructions' in str(exc.value)
+
+
+def test_h42_control_reminder_turns_stay_rescorable():
+    # Legitimate saved rows can contain harness-generated user reminder turns;
+    # replay reconstructs them identically, so identity must still pass.
+    case = scenario('APP-012')
+    model = FinalModel([call('spotify.status'), call('spotify.launch'), call('spotify.play_pause')])
+    row = evaluate_scenario(build_default_host(), model, case)
+    assert row['forced_final']
+    reminder_users = [m for m in row['transcript'] if m['role'] == 'user'][1:]
+    assert reminder_users  # the forced-final reminder is in the saved record
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0 if row['passed'] else 0.0},
+                'results': [copy.deepcopy(row)]}
+    out = rescore_saved_report(build_default_host(), [case], previous)
+    assert out['results'][0]['corrected_passed'] is row['passed']
+
+
+def test_h42_saved_forced_final_flag_must_match_replay():
+    case, previous = _prior_row()
+    tampered = copy.deepcopy(previous)
+    tampered['results'][0]['forced_final'] = True
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], tampered)
+    assert 'forced' in str(exc.value)
+
+
 def test_h29_second_result_for_one_call_is_rejected():
     case, previous = _prior_row()
     extra = copy.deepcopy(previous)
