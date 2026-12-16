@@ -170,7 +170,8 @@ class DiscoveryMenuTests(unittest.TestCase):
             return {"ok": True}
 
         out = run_loop(client, system_prompt="s", user_message="u",
-                       tool_specs=[spec("discovery"), spec("lookup")], execute=execute)
+                       tool_specs=[spec("discovery"), spec("lookup")], execute=execute,
+                       discovery_names=frozenset({"discovery"}))
         self.assertEqual(seen[:2], ["discovery", "lookup"])  # same batch, original menu
         self.assertIn("other", seen)                          # staged menu applies next turn
         self.assertEqual(out["claims"], "done")
@@ -193,7 +194,8 @@ class DiscoveryMenuTests(unittest.TestCase):
             return {"ok": True}
 
         run_loop(client, system_prompt="s", user_message="u",
-                 tool_specs=[spec("discovery"), spec("lookup")], execute=execute)
+                 tool_specs=[spec("discovery"), spec("lookup")], execute=execute,
+                 discovery_names=frozenset({"discovery"}))
         self.assertEqual(receipts, [])  # 'other' stays outside the unchanged menu
 
     def test_h07_replacement_menu_fits_before_inference_starts(self):
@@ -209,7 +211,7 @@ class DiscoveryMenuTests(unittest.TestCase):
 
         out = run_loop(client, system_prompt="s", user_message="u",
                        tool_specs=[spec("discovery")], context_budget_tokens=1024,
-                       execute=execute)
+                       execute=execute, discovery_names=frozenset({"discovery"}))
         self.assertEqual(len(client.calls), 1)  # the oversized menu never reached the provider
         self.assertEqual(out["stop_reason"], "context_overflow")
 

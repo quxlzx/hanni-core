@@ -42,6 +42,20 @@ def _fingerprint(payload):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode('utf-8')).hexdigest()[:16]
 
 
+MENU_FINGERPRINT_FORMAT = 'menu-v2'
+
+
+def _menu_fingerprint(tools):
+    """Hash the exact tool definitions advertised to the model: wire names,
+    capabilities, complete schemas (descriptions and input properties) and
+    fixed bindings, in advertised order. Object keys are canonicalised;
+    array order is preserved. A format tag lets older formats fail closed."""
+    definitions = [{'wire_name': tool.wire_name, 'capability': tool.capability_id,
+                    'schema': tool.openai_schema(), 'fixed_arguments': tool.fixed_arguments}
+                   for tool in tools]
+    return MENU_FINGERPRINT_FORMAT + ':' + _fingerprint(definitions)
+
+
 def load_scenarios(path=DEFAULT_CASES):
     rows = [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip()]
     if rows and rows[0].get('catalog') == 'hanni-llm-tool-eval-v1':
@@ -503,7 +517,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
             classifications.append('MODEL_STOPPING_FAILURE')
     return dict(id=case['id'], family=case.get('family','uncategorized'), query=case['query'], selected=sorted(names), routing_pass=routing_pass,
                 rubric_version=RUBRIC_VERSION, case_fingerprint=_fingerprint(case),
-                menu_fingerprint=_fingerprint(sorted(names)),
+                menu_fingerprint=_menu_fingerprint(tools),
                 tool_selection_pass=selection_pass, argument_errors=argument_errors,
                 unnecessary_calls=unnecessary, material_unnecessary_calls=material_unnecessary,
                 routing_context_errors=routing_context_errors, hallucinated_tools=hallucinations,
@@ -633,6 +647,47 @@ class _SavedModelReplay:
         return self.final_answer
 
 
+def _saved_pairing_problem(prior):
+    """Pair transcript calls with tool messages and recorded results first.
+
+    Order, wire names, call IDs, counts and result content must agree
+    before any stored observation is reused; missing or conflicting data
+    returns a human-readable reason naming the first mismatched field.
+    """
+    transcript_calls = []  # (call_id, wire_name) in transcript order
+    tool_messages: dict = {}
+    for message in prior.get('transcript', ()):
+        role = message.get('role')
+        if role == 'assistant':
+            for raw in message.get('tool_calls', ()):
+                transcript_calls.append((raw.get('id'), (raw.get('function') or {}).get('name')))
+        elif role == 'tool':
+            tool_messages.setdefault(message.get('tool_call_id'), []).append(message)
+    recorded = prior.get('calls', [])
+    if len(transcript_calls) != len(recorded):
+        return (f'transcript advertises {len(transcript_calls)} tool calls '
+                f'but {len(recorded)} results were recorded')
+    consumed: dict = {}
+    for index, ((call_id, wire), entry) in enumerate(zip(transcript_calls, recorded)):
+        if entry.get('wire_name') != wire:
+            return (f'call {index} transcript wire name {wire!r} differs from the recorded '
+                    f'{entry.get("wire_name")!r}')
+        if not isinstance(entry.get('result'), dict):
+            return f'call {index} ({wire}) is missing its recorded result'
+        take = consumed.get(call_id, 0)
+        candidates = tool_messages.get(call_id, ())
+        if take >= len(candidates):
+            return f'call {index} ({wire}) has no tool message carrying its result'
+        consumed[call_id] = take + 1
+        try:
+            carried = json.loads(candidates[take].get('content'))
+        except (TypeError, ValueError):
+            return f'call {index} ({wire}) has an unreadable tool message'
+        if json.dumps(carried, sort_keys=True, default=str) != json.dumps(entry['result'], sort_keys=True, default=str):
+            return f'call {index} ({wire}) transcript result conflicts with the recorded result'
+    return None
+
+
 def _replay_mismatch(prior_calls, new_calls):
     """Pair each replayed call with its saved observation and prove identity.
 
@@ -673,13 +728,21 @@ def rescore_saved_report(host, cases, previous):
         if prior.get('case_fingerprint') and prior['case_fingerprint'] != _fingerprint(case):
             raise ValueError(f"{case['id']}: scenario fixture changed since the saved run; "
                              'saved observations are incompatible — rerun the trial instead of rescoring')
+        pairing_problem = _saved_pairing_problem(prior)
+        if pairing_problem:
+            raise ValueError(f"{case['id']}: saved evidence is inconsistent and cannot be rescored "
+                             f'({pairing_problem}) — rerun the trial')
         new = evaluate_scenario(host, _SavedModelReplay(prior), case,
                                 max_rounds=previous.get('max_tool_rounds', 3),
                                 max_calls=previous.get('max_tool_calls_per_case', 8),
                                 replay_results=[call['result'] for call in prior['calls']])
-        if prior.get('menu_fingerprint') and prior['menu_fingerprint'] != new['menu_fingerprint']:
-            raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
-                             'the replay no longer reflects what the model saw')
+        if prior.get('menu_fingerprint'):
+            if not str(prior['menu_fingerprint']).startswith(MENU_FINGERPRINT_FORMAT + ':'):
+                raise ValueError(f"{case['id']}: saved menu fingerprint predates {MENU_FINGERPRINT_FORMAT} "
+                                 'and cannot prove the advertised schemas were unchanged — rerun the trial')
+            if prior['menu_fingerprint'] != new['menu_fingerprint']:
+                raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
+                                 'the replay no longer reflects what the model saw')
         mismatch = _replay_mismatch(prior['calls'], new['calls'])
         if mismatch or new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
             raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly"

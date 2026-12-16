@@ -243,7 +243,8 @@ def run(db_path, task_id, catalog):
                           context_budget_tokens=compression_threshold(model, client.max_tokens),
                           on_event=lambda text: store.event(task_id, text, state="running"),
                           on_progress=lambda progress: store.progress(task_id, progress),
-                          cancelled=cancelled, on_checkpoint=checkpoint, get_updates=background_updates)
+                          cancelled=cancelled, on_checkpoint=checkpoint, get_updates=background_updates,
+                          discovery_names=frozenset({discovery_schema["function"]["name"]}))
 
         from hanni.logs.redaction import redact_text
         claims = redact_text(result["claims"][:12000])

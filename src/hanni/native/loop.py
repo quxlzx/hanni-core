@@ -13,6 +13,7 @@ import json
 import math
 import re
 import time
+import uuid
 from typing import Any, Callable
 
 from .compact import compact, ContextOverflow
@@ -93,7 +94,8 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
              cancelled: Callable[[], bool] | None = None,
              on_checkpoint: Callable[[dict], None] | None = None,
              get_updates: Callable[[], list[dict]] | None = None,
-             task_anchor: str | None = None) -> dict:
+             task_anchor: str | None = None,
+             discovery_names: frozenset = frozenset()) -> dict:
     """Return final claims, interruption state, returned reasoning, and measured stats."""
     started = time.monotonic()
     schemas = [spec["schema"] for spec in tool_specs]
@@ -145,8 +147,36 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
 
     def checkpoint():
         if on_checkpoint:
-            on_checkpoint({'messages': messages, 'iterations': iterations,
-                           'stats': dict(stats), 'goal': user_message[:8000]})
+            try:
+                on_checkpoint({'messages': messages, 'iterations': iterations,
+                               'stats': dict(stats), 'goal': user_message[:8000]})
+            except (ValueError, KeyError) as exc:
+                # The durable store refused the write: the task is terminal
+                # and this worker has lost the right to persist. Stop on it;
+                # the last accepted checkpoint and receipts remain intact.
+                nonlocal stop_reason, interrupted
+                interrupted = True
+                stop_reason = 'cancelled'
+                raise InterruptedError('Checkpoint refused; task is terminal.') from exc
+
+    # Internal operation IDs are separate from the provider's correlation IDs:
+    # two distinct proposals can never share one durable action identity, and
+    # an exact retry reuses its original ID so the task store's replay applies.
+    # IDs found in restored messages (crash recovery) are reserved and reused.
+    run_nonce = uuid.uuid4().hex[:10]
+    op_sequence = 0
+    op_for_call: dict = {}
+    op_issued: set = set()
+    for restored in messages:
+        for restored_call in restored.get('tool_calls') or ():
+            if isinstance(restored_call, dict) and restored_call.get('op_id'):
+                op_issued.add(restored_call['op_id'])
+                op_for_call[(restored_call.get('id'), restored_call.get('function', {}).get('name'),
+                             restored_call.get('function', {}).get('arguments'))] = restored_call['op_id']
+                try:
+                    op_sequence = max(op_sequence, int(restored_call['op_id'].rsplit('-', 1)[1]) + 1)
+                except ValueError:
+                    pass
 
     def reasoning_entry(message, step):
         from hanni.logs.redaction import redact_text
@@ -275,6 +305,15 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 messages = compact(messages, client,
                                    max_tokens=max(256, context_budget_base - schema_cost),
                                    task_anchor=task_anchor or user_message)
+                # Compaction floors at 256 tokens regardless of the remainder;
+                # recheck the combined estimate immediately before dispatch so
+                # no request can exceed the budget the caller actually gave.
+                request_estimate = schema_cost + len(json.dumps(messages, ensure_ascii=False)) // 4
+                if request_estimate > context_budget_base:
+                    raise ContextOverflow(
+                        f'Request estimates {request_estimate} tokens and exceeds the '
+                        f'{context_budget_base}-token budget; protected messages no longer '
+                        'fit beside the advertised menu.')
             checkpoint()
             request_started = time.monotonic()
             reply = request_model(schemas or None)
@@ -298,7 +337,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         if not calls:
             final = strip_reasoning(content)
             messages.append({'role': 'assistant', 'content': final})
-            checkpoint()
+            try:
+                checkpoint()
+            except InterruptedError:
+                pass  # write right lost; stop_reason already records the stop
             finish_reason(reply)
             break
         # normalize an assistant turn that carries both prose and calls;
@@ -316,8 +358,22 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             generated.add(candidate)
             return candidate
 
-        calls = [dict(call, id=call.get("id") or fresh_call_id(index))
-                 for index, call in enumerate(calls)]
+        enriched = []
+        for index, call in enumerate(calls):
+            entry = dict(call, id=call.get("id") or fresh_call_id(index))
+            correlation = (entry["id"], entry["function"]["name"], entry["function"]["arguments"])
+            op = op_for_call.get(correlation)
+            if op is None:
+                op = f"op-{run_nonce}-{op_sequence}"
+                while op in op_issued:
+                    op_sequence += 1
+                    op = f"op-{run_nonce}-{op_sequence}"
+                op_sequence += 1
+                op_issued.add(op)
+                op_for_call[correlation] = op
+            entry['op_id'] = op
+            enriched.append(entry)
+        calls = enriched
         assistant = {"role": "assistant", "content": content, "tool_calls": calls}
         for key in ('reasoning_content', 'reasoning'):
             if isinstance(message.get(key), str):
@@ -345,7 +401,9 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                     try:
                         check_active()
                         dispatched = True
-                        receipt = execute(name, arguments, call['id'])
+                        # Durable identity is the internal operation ID, never
+                        # the provider's correlation ID.
+                        receipt = execute(name, arguments, call['op_id'])
                         if not isinstance(receipt, dict):
                             raise TypeError('Tool handler returned no object receipt.')
                     except (InterruptedError, TimeoutError) as exc:
@@ -358,12 +416,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                         receipt = error_receipt(exc, dispatched=not isinstance(exc, ValidationError))
                     finally:
                         stats['tool_seconds'] = stats['tool_seconds'] + max(0.0, time.monotonic() - tool_started)
-            # a successful discovery receipt stages the next turn's menu; it
-            # never rewrites the menu this response was proposed against, and
-            # a failed receipt cannot change anything
+            # Only the host-designated discovery capability may stage a new
+            # menu, and only on success and valid shape. Ordinary tool
+            # output, failed discovery and malformed updates never change
+            # what the model is shown on the next turn.
             data = receipt.get('data')
             replacement = data.get('replacement_menu') if isinstance(data, dict) else None
-            if replacement and receipt.get('ok') and _valid_schema_menu(replacement):
+            if (replacement and name in discovery_names and receipt.get('ok')
+                    and _valid_schema_menu(replacement)):
                 schemas = replacement
             observation = json.dumps({"untrusted_observation": receipt})
             cap = min(16000, max(1000, (context_budget_tokens or 8000) * 2))
@@ -376,7 +436,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                     messages.append({'role': 'tool', 'tool_call_id': remaining['id'], 'content':
                                      json.dumps({'ok': False, 'error': stop_reason, 'effects': 'none', 'executed': False})})
                 break
-        checkpoint()
+        try:
+            checkpoint()
+        except InterruptedError:
+            pass  # write right lost; the terminal receipt already stands
         if stop_reason:
             break
     else:
@@ -410,7 +473,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             checkpoint()
             finish_reason(reply)
         except Exception as exc:
-            if cancelled and cancelled():
+            if isinstance(exc, InterruptedError) or (cancelled and cancelled()):
                 stop_reason = 'cancelled'
             elif isinstance(exc, ContextOverflow):
                 stop_reason = 'context_overflow'

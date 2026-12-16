@@ -69,7 +69,9 @@ def test_fragmented_tool_arguments_are_not_executed_until_the_stream_finishes():
                       execute=lambda *args: calls.append(args) or {'ok': True},
                       context_budget_tokens=None, on_progress=progress.append)
     assert len(calls) == 1
-    assert calls[0] == ('lookup', {}, 'c1')
+    # since the 2026-12-15 R2 review the execute callback's action key is the
+    # durable operation ID; the provider correlation ID stays on the transcript
+    assert calls[0][0] == 'lookup' and calls[0][1] == {} and isinstance(calls[0][2], str)
     assert result['claims'] == 'Finished'
     assert any(item['reasoning'] and item['stats']['model_requests'] == 0 for item in progress)
     assert any(item['activity']['phase'] == 'tools' for item in progress)

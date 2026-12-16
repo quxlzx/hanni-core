@@ -72,6 +72,8 @@ class CronStore:
             db.execute('CREATE TABLE IF NOT EXISTS runs(task_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, '
                        'scheduled_for REAL NOT NULL, conversation TEXT NOT NULL, title TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)')
             db.execute('CREATE INDEX IF NOT EXISTS runs_delivery ON runs(delivered,scheduled_for)')
+            db.execute('CREATE TABLE IF NOT EXISTS slot_claims(job_id TEXT NOT NULL, scheduled_for REAL NOT NULL, '
+                       'claimed_at REAL NOT NULL, PRIMARY KEY(job_id,scheduled_for))')
             db.execute('CREATE TABLE IF NOT EXISTS deleted_jobs(id TEXT PRIMARY KEY)')
 
     def _tx(self):
@@ -167,6 +169,25 @@ class CronStore:
     def due(self, now: float) -> list[dict]:
         return [j for j in self.list() if j["enabled"] and j["next_run"] <= now]
 
+    def claim_slot(self, job_id: str, slot: float) -> bool:
+        """Atomically win one due slot before any task is submitted.
+
+        The claim re-reads the job inside the transaction: a pause, delete
+        or schedule edit that won the race invalidates the unclaimed slot
+        and this returns False. A slot claimed earlier is retryable until
+        it is marked delivered — the deterministic submission key makes
+        that retry idempotent (crash between claim and submit, or a
+        rewound next_run, redelivers the same task instead of a second one).
+        """
+        with self._tx() as db:
+            job = db.execute('SELECT enabled FROM jobs WHERE id=? AND next_run=?', (job_id, slot)).fetchone()
+            if job is None or not job[0]:
+                return False
+            db.execute('INSERT OR IGNORE INTO slot_claims(job_id,scheduled_for,claimed_at) VALUES(?,?,?)',
+                       (job_id, slot, time.time()))
+            return db.execute('SELECT 1 FROM runs WHERE job_id=? AND scheduled_for=? AND delivered=1',
+                              (job_id, slot)).fetchone() is None
+
     def advance(self, job_id: str, slot: float, task_id: str) -> None:
         with self._tx() as db:
             row = db.execute('SELECT interval_seconds,cadence,at_time,timezone,weekday FROM jobs WHERE id=? AND next_run=?', (job_id, slot)).fetchone()
@@ -193,6 +214,8 @@ def submit_due(store: CronStore, tasks, now: float) -> list[str]:
                    "context": {"local_runtime": {"auto_approve": job["auto_approve"]},
                                'scheduled_job_id': job['id'], 'conversation_id': job['conversation'],
                                'scheduled_for': job['next_run'], 'timezone': job['timezone']}}
+        if not store.claim_slot(job['id'], job['next_run']):
+            continue  # a pause, delete, edit or rival scheduler won this slot
         task = tasks.submit(f"cron-{job['id']}-{int(job['next_run'])}", payload)
         with store._tx() as db:
             db.execute('INSERT OR IGNORE INTO runs(task_id,job_id,scheduled_for,conversation,title) VALUES(?,?,?,?,?)',

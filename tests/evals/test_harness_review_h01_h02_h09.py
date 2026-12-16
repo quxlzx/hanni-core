@@ -182,6 +182,50 @@ def test_h10_legacy_unversioned_reports_are_not_rescored_as_comparable():
         rescore_saved_report(build_default_host(), [case], previous)
 
 
+# ---------------------------------------------------------------- H21
+
+def test_h21_changed_advertised_schema_cannot_pass_replay_validation():
+    """The menu fingerprint must cover the advertised tool definitions
+    themselves (schemas included), and carry a format version. Evidence
+    hashed under the old capability-names-only format is rejected instead
+    of silently surviving a registry property rename like before -> after."""
+    from hanni.evals.llm_tools import _fingerprint
+    case, previous = _prior_row()
+    control = rescore_saved_report(build_default_host(), [case], previous)
+    assert control['results'][0]['corrected_passed'] is True
+    assert str(previous['results'][0]['menu_fingerprint']).startswith('menu-v2:')
+    stale = copy.deepcopy(previous)
+    stale['results'][0]['menu_fingerprint'] = _fingerprint(sorted(previous['results'][0]['selected']))
+    with pytest.raises(ValueError):
+        rescore_saved_report(build_default_host(), [case], stale)
+
+
+# ---------------------------------------------------------------- H22
+
+def test_h22_conflicting_saved_result_is_rejected_with_a_named_reason():
+    case, previous = _prior_row()
+    conflicting = copy.deepcopy(previous)
+    entry = conflicting['results'][0]['calls'][0]
+    entry['result'] = {'ok': True, 'data': {'status': 'busy'}}  # transcript still says available
+    with pytest.raises(ValueError) as raised:
+        rescore_saved_report(build_default_host(), [case], conflicting)
+    assert 'conflicts' in str(raised.value)
+
+
+def test_h22_missing_saved_result_explains_incompatibility_instead_of_crashing():
+    case, previous = _prior_row()
+    missing = copy.deepcopy(previous)
+    missing['results'][0]['calls'][0]['result'] = None
+    try:
+        rescore_saved_report(build_default_host(), [case], missing)
+    except ValueError as exc:
+        assert 'inconsistent' in str(exc)
+    except IndexError:  # pre-fix behaviour: crash instead of an explanation
+        pytest.fail('missing recorded evidence must be rejected with a reason, not IndexError')
+    else:
+        pytest.fail('missing recorded evidence must be rejected, not accepted')
+
+
 # ---------------------------------------------------------------- H09
 
 def _prior_row(case_id='CAL-001'):
