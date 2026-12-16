@@ -1,6 +1,7 @@
 name: Package check (disposable, mirrors ci.yml build job)
 on:
-  workflow_dispatch:
+  push:
+    branches: ['h15-package-check']
 jobs:
   build:
     runs-on: windows-latest
