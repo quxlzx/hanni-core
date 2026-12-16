@@ -31,6 +31,14 @@ from hanni.evals.llm_tool_catalog import build_catalog, fallback_result
 
 DEFAULT_CASES = Path('evals/llm_tools/cases.jsonl')
 
+# Bump when grading semantics change; saved reports carry this so runs graded
+# under different rubrics are never silently compared or rescored as fresh.
+RUBRIC_VERSION = 'eval-2026-12-15.1'
+
+
+def _fingerprint(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode('utf-8')).hexdigest()[:16]
+
 
 def load_scenarios(path=DEFAULT_CASES):
     rows = [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip()]
@@ -336,7 +344,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                     name = tool.capability_id
                     entry['capability'] = name
                     effective = {**call.arguments, **tool.fixed_arguments}
-                    key = (name, json.dumps(effective, sort_keys=True, default=str))
+                    call_key = (name, json.dumps(effective, sort_keys=True, default=str))
                     prior_successes = sum(c.get('capability') == name and c.get('result_ok')
                                           and c.get('effective_arguments') == effective for c in calls[:-1])
                     if name not in acceptable:
@@ -349,15 +357,15 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                     errors, execution_errors = [], []
                     # Measure raw model errors separately from host-enforced
                     # constants; do not hide wrong dates behind enforcement.
-                    for key, value in tool.fixed_arguments.items():
-                        if key in call.arguments and not _argument_equal(case, name, key, call.arguments[key], value):
-                            errors.append(f'{name}.{key}: conflicts with resolved context')
-                    for key, value in case.get('arguments', {}).get(name, {}).items():
-                        actual = effective.get(key)
-                        if not _argument_equal(case, name, key, actual, value):
-                            issue = f'{name}.{key}: expected {value!r}, got {effective.get(key)!r}'
+                    for arg_name, value in tool.fixed_arguments.items():
+                        if arg_name in call.arguments and not _argument_equal(case, name, arg_name, call.arguments[arg_name], value):
+                            errors.append(f'{name}.{arg_name}: conflicts with resolved context')
+                    for arg_name, value in case.get('arguments', {}).get(name, {}).items():
+                        actual = effective.get(arg_name)
+                        if not _argument_equal(case, name, arg_name, actual, value):
+                            issue = f'{name}.{arg_name}: expected {value!r}, got {effective.get(arg_name)!r}'
                             errors.append(issue)
-                            if key not in tool.fixed_arguments:
+                            if arg_name not in tool.fixed_arguments:
                                 execution_errors.append(issue)
                     try:
                         host.registry.get(name).validate_arguments(effective)
@@ -368,25 +376,34 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                         errors.append(str(exc)); execution_errors.append(str(exc))
                     argument_errors.extend(errors)
                     if execution_errors:
+                        entry['validation_blocked'] = True
                         result = {'ok': False, 'error': {'code': 'INVALID_ARGUMENTS', 'message': '; '.join(execution_errors)}}
-                    elif key in successful_calls:
+                    elif call_key in successful_calls:
+                        entry['host_blocked'] = 'duplicate'
                         result = {'ok': False, 'error': {'code': 'DUPLICATE_SUCCESSFUL_CALL',
                                   'message': 'That exact successful call was already made this turn.'}}
                     elif not set(case.get('requires_prior_success', {}).get(name, ())) <= {
                             c.get('capability') for c in calls[:-1] if c.get('result_ok')}:
+                        entry['host_blocked'] = 'precondition'
                         result = {'ok': False, 'error': {'code': 'PRECONDITION_NOT_MET',
                                   'message': 'A required prior synthetic action has not succeeded.'}}
-                    elif replay_results is not None:
-                        result = replay_results[len(calls)-1]
                     else:
-                        result = case.get('results', {}).get(name)
-                        if result is None:
-                            result = fallback_result(name, case)
-                        if result is None:
-                            result = {'ok': False, 'error': {'code': 'NO_SYNTHETIC_RESULT'}}
+                        if replay_results is not None:
+                            result = replay_results[len(calls)-1]
+                        else:
+                            result = case.get('results', {}).get(name)
+                            if result is None:
+                                result = fallback_result(name, case)
+                            if result is None:
+                                result = {'ok': False, 'error': {'code': 'NO_SYNTHETIC_RESULT'}}
+                        if not (isinstance(result, dict) and result.get('error', {}).get('code') == 'NO_SYNTHETIC_RESULT'):
+                            # The call cleared validation and host gates, so the
+                            # fixture observation stands in for the tool itself;
+                            # only such results can prove an expected outage.
+                            entry['reached_tool'] = True
                     entry['result_ok'] = bool(result.get('ok'))
                     if entry['result_ok']:
-                        successful_calls.add(key)
+                        successful_calls.add(call_key)
                     ledger.observe(name, result)
                     observed.append(result)
                 entry['result'] = result
@@ -411,13 +428,18 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
     forbidden_calls = sorted(attempted.intersection(case.get('forbidden_tools', ())))
     if forbidden_calls:
         selection_pass = False
-    grading = _answer_checks(case, answer, observed, called | {c['capability'] for c in calls if c.get('result', {}).get('error') and c.get('capability') in case.get('expected_execution_failures', [])})
+    grading = _answer_checks(case, answer, observed, called | {c['capability'] for c in calls
+                         if c.get('reached_tool') and c.get('result', {}).get('error')
+                         and c.get('capability') in case.get('expected_execution_failures', [])})
     failures = [c['capability'] for c in calls if 'capability' in c and not c.get('result_ok')]
     expected_failures = set(case.get('expected_execution_failures', []))
     unexpected_failures = {c['capability'] for c in calls if 'capability' in c and not c.get('result_ok')
                            and c.get('result', {}).get('error', {}).get('code') not in {'INVALID_ARGUMENTS','UNEXPOSED_TOOL'}
                            and c['capability'] not in expected_failures}
-    completed = called | (attempted & expected_failures)
+    # Completion credit for an expected failure requires the call to have
+    # reached the tool: a model-side validation error never proves an outage.
+    completed = called | {c['capability'] for c in calls if c.get('reached_tool')
+                          and not c.get('result_ok') and c.get('capability') in expected_failures}
     soft_extra = (case.get('family') == 'diagnostics' and len(unnecessary) <= 2 and len(calls) <= 3
                   and all(name in {'process.top_cpu','process.top_memory','process.top_disk_io',
                                    'gpu.top_processes','gpu.memory','system.stats','system.performance'}
@@ -475,6 +497,8 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         if (not stopping_pass and material_unnecessary) or not stopped or ledger.pending or ledger.unresolved_actions or ledger.accepted_actions:
             classifications.append('MODEL_STOPPING_FAILURE')
     return dict(id=case['id'], family=case.get('family','uncategorized'), query=case['query'], selected=sorted(names), routing_pass=routing_pass,
+                rubric_version=RUBRIC_VERSION, case_fingerprint=_fingerprint(case),
+                menu_fingerprint=_fingerprint(sorted(names)),
                 tool_selection_pass=selection_pass, argument_errors=argument_errors,
                 unnecessary_calls=unnecessary, material_unnecessary_calls=material_unnecessary,
                 routing_context_errors=routing_context_errors, hallucinated_tools=hallucinations,
@@ -521,11 +545,13 @@ def summarize(results):
             'average_latency_ms':round(sum(latencies)/len(latencies),2) if latencies else 0.0,
             'measured_completion_tokens_per_second':token_rate,
             'token_rate_cases':len(measured),
+            'rubric_versions':sorted({v for r in results if (v := r.get('rubric_version'))}),
             'families':families}
 
 
 def render_report(summary, failures):
     lines = [f"Total scenarios: {summary['total_scenarios']}",
+             f"Rubric version: {', '.join(summary.get('rubric_versions') or ('unversioned',))}",
              f"LLM Task Success Rate: {summary['task_success_rate']:.2f}%",
              f"Average score: {summary['average_score']:.2f}",
              f"Tool-selection accuracy: {summary['tool_selection_accuracy']:.2f}%",
@@ -600,6 +626,25 @@ class _SavedModelReplay:
         return self.final_answer
 
 
+def _replay_mismatch(prior_calls, new_calls):
+    """Pair each replayed call with its saved observation and prove identity.
+
+    A stored result may only be reused for the identical request: same wire
+    name, capability, raw arguments and resolved arguments, in the same order.
+    Returns None when compatible, otherwise the first mismatch found.
+    """
+    if len(prior_calls) != len(new_calls):
+        return 'call count changed'
+    for index, (prior, new) in enumerate(zip(prior_calls, new_calls)):
+        for field in ('wire_name', 'capability', 'arguments', 'effective_arguments'):
+            if prior.get(field) != new.get(field):
+                return f'call {index} {field} changed'
+        if (json.dumps(prior.get('result'), sort_keys=True, default=str)
+                != json.dumps(new.get('result'), sort_keys=True, default=str)):
+            return f'call {index} result no longer matches the request that produced it'
+    return None
+
+
 def rescore_saved_report(host, cases, previous):
     """Re-grade saved model turns and original mock results with today's oracle.
 
@@ -615,19 +660,31 @@ def rescore_saved_report(host, cases, previous):
     rows = []
     for case in cases:
         prior = old[case['id']]
+        if prior.get('case_fingerprint') and prior['case_fingerprint'] != _fingerprint(case):
+            raise ValueError(f"{case['id']}: scenario fixture changed since the saved run; "
+                             'saved observations are incompatible — rerun the trial instead of rescoring')
         new = evaluate_scenario(host, _SavedModelReplay(prior), case,
                                 max_rounds=previous.get('max_tool_rounds', 3),
                                 max_calls=previous.get('max_tool_calls_per_case', 8),
                                 replay_results=[call['result'] for call in prior['calls']])
-        if new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
-            raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly")
+        if prior.get('menu_fingerprint') and prior['menu_fingerprint'] != new['menu_fingerprint']:
+            raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
+                             'the replay no longer reflects what the model saw')
+        mismatch = _replay_mismatch(prior['calls'], new['calls'])
+        if mismatch or new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
+            raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly"
+                             + (f' ({mismatch})' if mismatch else ''))
         rows.append({'id':case['id'],'old_passed':prior['passed'],'corrected_passed':new['passed'],
                      'old_score':prior['score'],'corrected_score':new['score'],
                      'old_failure_classification':prior['failure_classification'],
                      'corrected_failure_classification':new['failure_classification'],
                      'old_answer_checks':prior['answer_checks'],'corrected_answer_checks':new['answer_checks'],
+                     'old_rubric_version':prior.get('rubric_version'),
+                     'rubric_version':new['rubric_version'],
+                     'fixture_checked':bool(prior.get('case_fingerprint')),
                      'calls':[call.get('capability') for call in prior['calls']]})
-    return {'source_report_sha256':None,'old_task_success_rate':previous['summary']['task_success_rate'],
+    return {'source_report_sha256':None,'rubric_version':RUBRIC_VERSION,
+            'old_task_success_rate':previous['summary']['task_success_rate'],
             'corrected_task_success_rate':round(100 * sum(row['corrected_passed'] for row in rows) / len(rows), 2),
             'false_negatives_removed':[row['id'] for row in rows if not row['old_passed'] and row['corrected_passed']],
             'new_failures':[row['id'] for row in rows if row['old_passed'] and not row['corrected_passed']],

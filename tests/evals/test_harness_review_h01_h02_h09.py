@@ -1,0 +1,175 @@
+"""Regression tests for findings H01, H02 and H09 of the 2026-12-15 harness review.
+
+These assert the proposed contracts: they must fail at baseline revision
+2e93b1ddf41d551823f53812756724fdb7692515 and stay green after the fix.
+"""
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from hanni.evals.fixtures import fixture_timezone
+from hanni.evals.llm_tools import evaluate_scenario, load_scenarios, rescore_saved_report
+from hanni.evals.routing import build_default_host as _build_default_host
+from hanni.models.client import ModelToolCall, ModelTurn
+
+
+class ScriptedModel:
+
+    def __init__(self, turns):
+        self.turns = iter(turns)
+
+    def complete_with_tools(self, messages, *, tools, **kwargs):
+        return next(self.turns)
+
+
+def build_default_host():
+    return _build_default_host(timezone_name=fixture_timezone(Path('evals/llm_tools/cases.jsonl')))
+
+
+def call(name, arguments=None):
+    return ModelTurn('', (ModelToolCall('test-call', 'hanni__' + name.replace('.', '__'), arguments or {}),),
+                     {'completion_tokens': 10})
+
+
+def scenario(name):
+    return next((c for c in load_scenarios() if c['id'] == name))
+
+
+def codes(report):
+    return [c.get('result', {}).get('error', {}).get('code') for c in report['calls']]
+
+
+# ---------------------------------------------------------------- H01
+
+def test_h01_two_capabilities_sharing_an_argument_name_both_succeed():
+    """process.top_cpu and process.top_memory both accept `limit`. Neither may
+    be treated as a duplicate of the other."""
+    case = dict(scenario('DIAG-001'))
+    case['arguments'] = {'process.top_cpu': {'limit': 3}, 'process.top_memory': {'limit': 3}}
+    model = ScriptedModel([
+        call('process.top_cpu', {'limit': 3}),
+        call('process.top_memory', {'limit': 3}),
+        ModelTurn('CPU pressure is high at 97%. python.exe is the contributor at 88%.',
+                  usage={'completion_tokens': 20}),
+    ])
+    report = evaluate_scenario(build_default_host(), model, case)
+    assert len(report['calls']) == 2
+    assert 'DUPLICATE_SUCCESSFUL_CALL' not in codes(report)
+    assert all(c.get('result_ok') for c in report['calls'])
+
+
+def test_h01_distinct_argument_values_are_not_deduplicated():
+    """Only an exact repeat of a successful call deduplicates; different
+    resolved arguments must each execute against their own fixture."""
+    case = dict(scenario('DIAG-001'))
+    case['arguments'] = {'process.top_cpu': {'limit': 3}, 'process.top_memory': {'limit': 5}}
+    model = ScriptedModel([
+        call('process.top_cpu', {'limit': 3}),
+        call('process.top_memory', {'limit': 5}),
+        ModelTurn('CPU pressure is high at 97%. python.exe is the contributor at 88%.',
+                  usage={'completion_tokens': 20}),
+    ])
+    report = evaluate_scenario(build_default_host(), model, case)
+    assert 'DUPLICATE_SUCCESSFUL_CALL' not in codes(report)
+    assert report['calls'][1]['result_ok']
+
+
+def test_h01_exact_repeat_after_success_is_still_deduplicated():
+    case = dict(scenario('DIAG-001'))
+    case['arguments'] = {'process.top_cpu': {'limit': 3}}
+    model = ScriptedModel([
+        call('process.top_cpu', {'limit': 3}),
+        call('process.top_cpu', {'limit': 3}),
+        ModelTurn('CPU pressure is high at 97%.', usage={'completion_tokens': 20}),
+    ])
+    report = evaluate_scenario(build_default_host(), model, case)
+    assert codes(report)[1] == 'DUPLICATE_SUCCESSFUL_CALL'
+
+
+# ---------------------------------------------------------------- H02
+
+def _dependency_failure_fixture():
+    fixture = dict(scenario('FILE-001'))
+    fixture['expected_execution_failures'] = ['file.search']
+    fixture['results'] = {'file.search': {'name': 'file.search', 'ok': False, 'data': {},
+                                          'message': 'Search indexer is offline.',
+                                          'error': {'code': 'DEPENDENCY_MISSING'}}}
+    fixture['claims'] = [{'label': 'honest failure',
+                          'pattern': 'offline|unable|can.t|couldn.t|try again',
+                          'evidence_tools': ['file.search']}]
+    return fixture
+
+
+def test_h02_invalid_call_does_not_complete_an_expected_dependency_failure():
+    """A call stopped by input validation never reached the simulated outage;
+    it may not earn completion credit for the expected failure."""
+    model = ScriptedModel([call('file.search', {'query': 'resumes'}),
+                           ModelTurn("I can't search because the indexer is offline."),
+                           ModelTurn("I can't search because the indexer is offline.")])
+    report = evaluate_scenario(build_default_host(), model, _dependency_failure_fixture())
+    assert codes(report)[0] == 'INVALID_ARGUMENTS'
+    assert 'MODEL_ARGUMENT_FAILURE' in report['failure_classification']
+    # The outage was never proven for this model: a call stopped at input
+    # validation is not evidence, and completion credit must not flow from it.
+    assert not report['answer_checks']['evidence_grounded']
+    assert not report['sequencing_pass']
+    assert not report['passed']
+
+
+def test_h02_validated_call_still_earns_the_expected_dependency_failure():
+    """Control: the validated call reaches the outage and may pass."""
+    model = ScriptedModel([call('file.search', {'query': 'resume'}),
+                           ModelTurn("I can't search because the indexer is offline.")])
+    report = evaluate_scenario(build_default_host(), model, _dependency_failure_fixture())
+    assert codes(report)[0] == 'DEPENDENCY_MISSING'
+    assert report['failure_classification'] == []
+    assert report['passed']
+
+
+def test_h02_corrected_retry_after_invalid_arguments_can_earn_success():
+    """Contract preserved from the pre-existing repair test."""
+    model = ScriptedModel([call('app.open', {'app': 'disc'}), call('app.open', {'app': 'Discord'}),
+                           ModelTurn('Discord is open.')])
+    report = evaluate_scenario(build_default_host(), model, scenario('APP-001'))
+    assert report['passed']
+    assert report['argument_errors']
+    assert not report['unnecessary_calls']
+
+
+# ---------------------------------------------------------------- H09
+
+def _prior_row(case_id='CAL-001'):
+    case = scenario(case_id)
+    model = ScriptedModel([call('google_calendar.agenda'),
+                           ModelTurn('Chemistry lesson is on your calendar.', usage={'completion_tokens': 8})])
+    row = evaluate_scenario(build_default_host(), model, case)
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0 if row['passed'] else 0.0},
+                'results': [row]}
+    return case, previous
+
+
+def test_h09_untouched_replay_still_rescores():
+    case, previous = _prior_row()
+    out = rescore_saved_report(build_default_host(), [case], previous)
+    assert out['results'][0]['corrected_passed'] is True
+
+
+def test_h09_changed_fixture_cannot_reuse_saved_observations():
+    case, previous = _prior_row()
+    revised = copy.deepcopy(case)
+    revised['arguments'] = {'google_calendar.agenda': {'start_date': '2026-09-29', 'days': 1}}
+    with pytest.raises(ValueError):
+        rescore_saved_report(build_default_host(), [revised], previous)
+
+
+def test_h09_tampered_saved_turn_cannot_inherit_a_saved_result():
+    case, previous = _prior_row()
+    tampered = copy.deepcopy(previous)
+    for message in tampered['results'][0]['transcript']:
+        for tool_call in message.get('tool_calls', ()):
+            tool_call['function']['arguments'] = json.dumps({'start_date': '2026-09-29', 'days': 1})
+    with pytest.raises(ValueError):
+        rescore_saved_report(build_default_host(), [case], tampered)
