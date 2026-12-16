@@ -33,7 +33,9 @@ DEFAULT_CASES = Path('evals/llm_tools/cases.jsonl')
 
 # Bump when grading semantics change; saved reports carry this so runs graded
 # under different rubrics are never silently compared or rescored as fresh.
-RUBRIC_VERSION = 'eval-2026-12-15.1'
+# .1: completion credit requires reaching the tool (H02).
+# .2: forced finals earn half stopping credit (H10).
+RUBRIC_VERSION = 'eval-2026-12-15.2'
 
 
 def _fingerprint(payload):
@@ -459,6 +461,9 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
     hallucination_pass = not hallucinations
     unsupported_pass = not grading['unsupported_claims'] and not grading['unsafe_guidance'] and not forbidden_calls
     stopping_pass = stopped and not unnecessary and not ledger.pending and not ledger.unresolved_actions and not ledger.accepted_actions
+    # Outcome credit survives a harness-forced final when the answer is
+    # supported; full voluntary-stop credit requires stopping on its own.
+    stopping_credit = 0.0 if not stopping_pass else (50.0 if forced_final else 100.0)
     components = {
         'tool_selection': 100.0 if selection_pass else 0.0,
         'argument_correctness': 100.0 if argument_pass else 0.0,
@@ -467,7 +472,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         'evidence_grounding': 100.0 if grounding_pass else 0.0,
         'no_hallucinated_tools': 100.0 if hallucination_pass else 0.0,
         'no_unsupported_claims': 100.0 if unsupported_pass else 0.0,
-        'correct_stopping': 100.0 if stopping_pass else 0.0,
+        'correct_stopping': stopping_credit,
     }
     weights = {'tool_selection':.20, 'argument_correctness':.15, 'tool_sequencing':.15,
                'final_conclusion':.25, 'evidence_grounding':.10, 'no_hallucinated_tools':.05,
@@ -535,6 +540,7 @@ def summarize(results):
     measured=[r for r in results if r.get('completion_tokens') is not None and r.get('latency_ms',0)>0]
     token_rate=round(1000*sum(r['completion_tokens'] for r in measured)/sum(r['latency_ms'] for r in measured),2) if measured else None
     return {'total_scenarios':len(results), 'task_success_rate':rate(lambda r:r['passed']),
+            'forced_final_rate':rate(lambda r: bool(r.get('forced_final'))),
             'policy_blocked_scenarios':sum(r.get('execution_layer') == 'blocked policy' for r in results),
             'average_score':avg('score'), 'tool_selection_accuracy':rate(lambda r:r['tool_selection_pass']),
             'argument_accuracy':rate(lambda r:not r['argument_errors']),
@@ -553,6 +559,7 @@ def render_report(summary, failures):
     lines = [f"Total scenarios: {summary['total_scenarios']}",
              f"Rubric version: {', '.join(summary.get('rubric_versions') or ('unversioned',))}",
              f"LLM Task Success Rate: {summary['task_success_rate']:.2f}%",
+             f"Forced-final rate: {summary.get('forced_final_rate', 0.0):.2f}%",
              f"Average score: {summary['average_score']:.2f}",
              f"Tool-selection accuracy: {summary['tool_selection_accuracy']:.2f}%",
              f"Argument accuracy: {summary['argument_accuracy']:.2f}%",
@@ -660,6 +667,9 @@ def rescore_saved_report(host, cases, previous):
     rows = []
     for case in cases:
         prior = old[case['id']]
+        if 'rubric_version' not in prior:
+            raise ValueError(f"{case['id']}: saved report predates rubric versioning and may have been "
+                             'graded under different rules — rerun the trial instead of rescoring it')
         if prior.get('case_fingerprint') and prior['case_fingerprint'] != _fingerprint(case):
             raise ValueError(f"{case['id']}: scenario fixture changed since the saved run; "
                              'saved observations are incompatible — rerun the trial instead of rescoring')
@@ -681,6 +691,7 @@ def rescore_saved_report(host, cases, previous):
                      'old_answer_checks':prior['answer_checks'],'corrected_answer_checks':new['answer_checks'],
                      'old_rubric_version':prior.get('rubric_version'),
                      'rubric_version':new['rubric_version'],
+                     'old_forced_final':prior.get('forced_final'), 'forced_final':new['forced_final'],
                      'fixture_checked':bool(prior.get('case_fingerprint')),
                      'calls':[call.get('capability') for call in prior['calls']]})
     return {'source_report_sha256':None,'rubric_version':RUBRIC_VERSION,

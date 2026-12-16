@@ -138,6 +138,50 @@ def test_h02_corrected_retry_after_invalid_arguments_can_earn_success():
     assert not report['unnecessary_calls']
 
 
+# ---------------------------------------------------------------- H10
+
+class FinalModel(ScriptedModel):
+    """Used all its tool rounds; only the harness prompt produced the answer."""
+
+    def chat(self, messages):
+        return 'Spotify is playing now.'
+
+
+def test_h10_forced_final_earns_half_stopping_credit_not_full():
+    client = FinalModel([call('spotify.status'), call('spotify.launch'), call('spotify.play_pause')])
+    report = evaluate_scenario(build_default_host(), client, scenario('APP-012'))
+    assert report['forced_final'] and report['passed']  # bounded finals still pass the task
+    assert report['component_scores']['correct_stopping'] == 50.0
+
+
+def test_h10_voluntary_stop_keeps_full_stopping_credit():
+    model = ScriptedModel([call('system.stats'), call('process.top_cpu'),
+                           ModelTurn('CPU pressure is high at 97%. python.exe is the contributor at 88%.')])
+    report = evaluate_scenario(build_default_host(), model, scenario('DIAG-001'))
+    assert not report['forced_final']
+    assert report['component_scores']['correct_stopping'] == 100.0
+
+
+def test_h10_summary_exposes_forced_final_rate():
+    from hanni.evals.llm_tools import summarize
+    forced = FinalModel([call('spotify.status'), call('spotify.launch'), call('spotify.play_pause')])
+    voluntary = ScriptedModel([call('system.stats'), call('process.top_cpu'),
+                               ModelTurn('CPU pressure is high at 97%. python.exe is the contributor at 88%.')])
+    rows = [evaluate_scenario(build_default_host(), forced, scenario('APP-012')),
+            evaluate_scenario(build_default_host(), voluntary, scenario('DIAG-001'))]
+    summary = summarize(rows)
+    assert summary['forced_final_rate'] == 50.0
+
+
+def test_h10_legacy_unversioned_reports_are_not_rescored_as_comparable():
+    case, previous = _prior_row()
+    for row in previous['results']:
+        for key in ('rubric_version', 'case_fingerprint', 'menu_fingerprint'):
+            row.pop(key, None)
+    with pytest.raises(ValueError):
+        rescore_saved_report(build_default_host(), [case], previous)
+
+
 # ---------------------------------------------------------------- H09
 
 def _prior_row(case_id='CAL-001'):
