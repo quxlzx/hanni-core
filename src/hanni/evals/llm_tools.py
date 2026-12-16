@@ -662,13 +662,7 @@ def _saved_pairing_problem(prior):
     results_by_id: dict = {}
     for message in prior.get('transcript', ()):
         role = message.get('role')
-        if role == 'assistant':
-            for raw in message.get('tool_calls', ()):
-                call_id = raw.get('id')
-                wire = (raw.get('function') or {}).get('name')
-                transcript_calls.append((call_id, wire))
-                pending.setdefault(call_id, []).append(wire)
-        elif role == 'tool':
+        if role == 'tool':
             call_id = message.get('tool_call_id')
             if not pending.get(call_id):
                 return (f'tool result {call_id!r} appears without an unanswered preceding '
@@ -679,6 +673,22 @@ def _saved_pairing_problem(prior):
                 return (f'tool result {call_id!r} names {name!r} but the call asked for '
                         f'{wire_expected!r}')
             results_by_id.setdefault(call_id, []).append(message)
+        else:
+            # Chronology is part of the evidence: every observation must be
+            # answered before the next user, system or assistant turn begins
+            # (with or without further calls), so a result can never
+            # retroactively support an answer that came first. Parallel
+            # results may still finish in any order within their batch.
+            if any(pending[call_id] for call_id in pending):
+                unanswered = next(call_id for call_id in pending if pending[call_id])
+                return (f"{role} turn begins while tool call {unanswered!r} is still "
+                        'unanswered — observations cannot follow a later turn')
+            if role == 'assistant':
+                for raw in message.get('tool_calls', ()):
+                    call_id = raw.get('id')
+                    wire = (raw.get('function') or {}).get('name')
+                    transcript_calls.append((call_id, wire))
+                    pending.setdefault(call_id, []).append(wire)
     if any(pending[call_id] for call_id in pending):
         missing = next(call_id for call_id in pending if pending[call_id])
         return f'call {missing!r} has no tool message carrying its result'

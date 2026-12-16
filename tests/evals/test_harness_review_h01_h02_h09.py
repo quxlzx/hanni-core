@@ -235,6 +235,44 @@ def test_h28_missing_menu_fingerprint_cannot_be_rescored():
     assert 'menu fingerprint' in str(exc.value)
 
 
+def test_h36_observation_after_the_final_answer_is_rejected():
+    case, previous = _prior_row()
+    moved = copy.deepcopy(previous)
+    seq = moved['results'][0]['transcript']
+    tool_at = next(i for i, m in enumerate(seq) if m.get('role') == 'tool')
+    seq.append(seq.pop(tool_at))  # observation now trails the final answer
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], moved)
+    assert 'still' in str(exc.value) and 'unanswered' in str(exc.value)
+
+
+def test_h36_control_parallel_results_in_reverse_order_still_rescore():
+    case = scenario('DIAG-018')
+    row = evaluate_scenario(build_default_host(), ScriptedModel(
+        [call('device.disk_health'), call('process.top_disk_io'),
+         ModelTurn('Disk health looks fine; OneDrive.exe has heavy disk I/O and may be slowing loading.')]), case)
+    assert row['passed']
+    seq = row['transcript']
+    call_msgs = [m for m in seq if m.get('tool_calls')]
+    tool_msgs = [m for m in seq if m.get('role') == 'tool']
+    # Rebuild as one genuine parallel batch: single assistant turn with both
+    # calls, results delivered in reverse order.
+    batch = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": f"pc-{i}", "type": "function",
+         "function": {"name": m["name"],
+                      "arguments": json.dumps(row["calls"][i]["arguments"])}}
+        for i, m in enumerate(tool_msgs)]}
+    for i, m in enumerate(tool_msgs):
+        m["tool_call_id"] = f"pc-{i}"
+    head = seq[:seq.index(call_msgs[0])]
+    final = [m for m in seq if m.get("role") == "assistant" and not m.get("tool_calls")][-1]
+    row["transcript"] = head + [batch, tool_msgs[1], tool_msgs[0], final]
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0}, 'results': [copy.deepcopy(row)]}
+    out = rescore_saved_report(build_default_host(), [case], previous)
+    assert out['results'][0]['corrected_passed'] is True
+
+
 def test_h29_second_result_for_one_call_is_rejected():
     case, previous = _prior_row()
     extra = copy.deepcopy(previous)

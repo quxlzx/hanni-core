@@ -174,13 +174,13 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             interrupted = True
 
     def checkpoint():
+        nonlocal stop_reason, interrupted, failure
         if on_checkpoint:
             try:
                 on_checkpoint({'messages': messages, 'iterations': iterations,
                                'stats': dict(stats), 'goal': user_message[:8000]})
             except (ValueError, KeyError) as exc:
                 from hanni.hermes.state import CheckpointRefused
-                nonlocal stop_reason, interrupted, failure
                 if isinstance(exc, CheckpointRefused):
                     # The durable store refused the write because the task is
                     # terminal: this worker has lost the right to persist. Stop
@@ -191,6 +191,15 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 # The payload was valid but the store could not accept it
                 # (oversized journal, schema drift): a storage fault, never a
                 # cancellation and never a success.
+                interrupted = True
+                stop_reason = 'storage_failure'
+                failure = error_receipt(exc)
+                raise CheckpointStorage('Progress could not be persisted.') from exc
+            except Exception as exc:
+                # Any other persistence fault (SQLite busy/disk/lock errors)
+                # is the same class of event: stop with a storage failure at
+                # the storage boundary — never an escaping traceback and
+                # never a provider retry that re-runs completed work.
                 interrupted = True
                 stop_reason = 'storage_failure'
                 failure = error_receipt(exc)
@@ -390,7 +399,11 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 final = ''
                 break
             except CheckpointStorage:
-                break  # storage fault already recorded by checkpoint()
+                # A rejected save means the answer was never durable: it
+                # cannot be returned as if it had been. The structured
+                # storage failure takes its place.
+                final = ''
+                break
             finish_reason(reply)
             break
         # normalize an assistant turn that carries both prose and calls;
@@ -533,6 +546,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             checkpoint()
             finish_reason(reply)
         except Exception as exc:
+            if isinstance(exc, (CheckpointStorage, InterruptedError)):
+                # Neither a cancellation nor a rejected save may leave the
+                # uncommitted draft in claims: the structured stop text does.
+                final = ''
             if isinstance(exc, CheckpointStorage):
                 stop_reason = 'storage_failure'
             elif isinstance(exc, InterruptedError) or (cancelled and cancelled()):

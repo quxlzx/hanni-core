@@ -262,7 +262,12 @@ def run(db_path, task_id, catalog):
         # an answer; the human sees the answer plus the interruption event.
         completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow', 'storage_failure'} and bool(claims.strip()) and (
             not result["interrupted"] or bool(actions))
-        if completed and not regenerate_only and not cancelled():
+        # Automatic skill credit requires a CLEAN voluntary stop: a truncated,
+        # filtered, iteration-limited, forced-final or otherwise interrupted
+        # answer may still be reviewable, but it must not teach the router —
+        # a saved route silently influences the next task (R4 · H37).
+        if (completed and not result.get('interrupted') and result.get('stop_reason') is None
+                and not regenerate_only and not cancelled()):
             read_names = [a['arguments'].get('name') for a in actions if a['spec']['name'] == 'skill_read'
                           and (a.get('receipt') or {}).get('ok') is True]
             try:
