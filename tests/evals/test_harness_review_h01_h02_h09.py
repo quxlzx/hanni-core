@@ -291,7 +291,21 @@ def test_h40_trailing_contradictory_assistant_turn_is_rejected():
         {'role': 'assistant', 'content': 'Correction: the calendar is empty'})
     with pytest.raises(ValueError) as exc:
         rescore_saved_report(build_default_host(), [case], padded)
-    assert 'final-answer turns' in str(exc.value) or 'follow the saved final answer' in str(exc.value)
+    assert 'assistant turns' in str(exc.value) and 'replay' in str(exc.value)
+
+
+def test_h40_control_forced_final_row_still_rescores():
+    # The forced-final answer comes from the chat() fallback and never joins
+    # the transcript as an assistant turn — 0 answer turns is legitimate there.
+    case = scenario('APP-012')
+    model = FinalModel([call('spotify.status'), call('spotify.launch'), call('spotify.play_pause')])
+    row = evaluate_scenario(build_default_host(), model, case)
+    assert row['forced_final']
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0 if row['passed'] else 0.0},
+                'results': [copy.deepcopy(row)]}
+    out = rescore_saved_report(build_default_host(), [case], previous)
+    assert out['results'][0]['corrected_passed'] is row['passed']
 
 
 def test_h41_duplicate_ids_in_one_batch_are_rejected():

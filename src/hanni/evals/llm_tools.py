@@ -701,16 +701,20 @@ def _saved_pairing_problem(prior):
     if any(pending[call_id] for call_id in pending):
         missing = next(call_id for call_id in pending if pending[call_id])
         return f'call {missing!r} has no tool message carrying its result'
-    # The replay consumes exactly one terminal assistant answer. Any other
-    # content-bearing assistant turn — appended "correction" or orphan —
-    # would be silently ignored by replay while still sitting in the saved
-    # evidence (H40).
-    answer_turns = [i for i, m in enumerate(prior.get('transcript', ()))
+    # The replay consumes exactly one terminal assistant answer — except for
+    # forced-final rows, whose answer comes from the chat() fallback and is
+    # legitimately absent from the transcript (R5 · H40 + R6 live finding:
+    # forced-final and reminder-nudge transcript shapes must stay rescorable).
+    # Any extra assistant turn that replay cannot reconstruct is caught by the
+    # replay-time assistant-turn count comparison below.
+    seq = prior.get('transcript', ())
+    answer_turns = [i for i, m in enumerate(seq)
                     if m.get('role') == 'assistant' and not m.get('tool_calls')]
-    if len(answer_turns) != 1:
-        return (f'transcript holds {len(answer_turns)} final-answer turns; the replay '
-                'can only account for one — rerun the trial')
-    if answer_turns[0] != len(prior.get('transcript', ())) - 1:
+    if not answer_turns:
+        if not prior.get('forced_final'):
+            return ('transcript holds no final-answer turn though the run stopped '
+                    'voluntarily — rerun the trial')
+    elif answer_turns[-1] != len(seq) - 1:
         return ('assistant turns follow the saved final answer; the replay cannot '
                 'account for them — rerun the trial')
     recorded = prior.get('calls', [])
@@ -799,9 +803,16 @@ def rescore_saved_report(host, cases, previous):
             raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
                              'the replay no longer reflects what the model saw')
         mismatch = _replay_mismatch(prior['calls'], new['calls'])
+        prior_turns = sum(1 for m in prior.get('transcript', ()) if m.get('role') == 'assistant')
+        new_turns = sum(1 for m in new.get('transcript', ()) if m.get('role') == 'assistant')
         if mismatch or new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
             raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly"
                              + (f' ({mismatch})' if mismatch else ''))
+        if prior_turns != new_turns:
+            raise ValueError(f"{case['id']}: saved transcript holds {prior_turns} assistant turns "
+                             f"but the replay reconstructs {new_turns} — the record contains turns "
+                             'the replay does not consume (added, dropped or rewritten answer turns); '
+                             'rerun the trial')
         rows.append({'id':case['id'],'old_passed':prior['passed'],'corrected_passed':new['passed'],
                      'old_score':prior['score'],'corrected_score':new['score'],
                      'old_failure_classification':prior['failure_classification'],
