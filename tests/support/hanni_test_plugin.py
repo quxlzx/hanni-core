@@ -27,7 +27,10 @@ def isolated_test_boundaries(tmp_path, monkeypatch):
             monkeypatch.setattr(WinVaultKeyring, name, blocked)
     try:
         import sounddevice
-    except (ImportError, OSError):
+    except (ImportError, OSError, RuntimeError):
+        # Headless Linux runners can import sounddevice (libportaudio2) yet
+        # fail Pa_Initialize with no audio server; sounddevice raises
+        # PortAudioError, which subclasses RuntimeError, not OSError.
         sounddevice = None
     if sounddevice:
         for name in ('InputStream', 'OutputStream', 'RawInputStream', 'RawOutputStream', 'play', 'rec', 'playrec'):
