@@ -49,8 +49,11 @@ def test_hardware_and_capture_launchers_are_disabled():
         subprocess.run(['powershell.exe', '-NoProfile', '-Command', 'exit'], check=True)
     try:
         import sounddevice
-    except OSError:
-        sounddevice = None  # PortAudio library absent (headless Linux): capture is unreachable
+    except Exception:
+        # Headless Linux: either the library is absent (OSError at import) or
+        # this sounddevice build runs Pa_Initialize during import and fails
+        # with PortAudioError (Exception subclass) when no audio server exists.
+        sounddevice = None
     if sounddevice is not None:
         with pytest.raises(TestBoundaryBlocked, match='microphone'):
             sounddevice.InputStream()

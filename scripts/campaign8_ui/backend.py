@@ -92,10 +92,11 @@ class OriginalBackend:
             stack.enter_context(patch.object(os, 'startfile', unavailable_popen))
         try:
             import sounddevice
-        except OSError:
-            # Headless Linux runners may lack the PortAudio library entirely;
-            # the streams are conceptually unavailable there already, which is
-            # exactly the state this guard enforces.
+        except Exception:
+            # Headless Linux runners may lack the PortAudio library (OSError)
+            # or fail Pa_Initialize during import with PortAudioError when no
+            # audio server exists; the streams are conceptually unavailable
+            # there already — exactly the state this guard enforces.
             sounddevice = None
         if sounddevice is not None:
             stack.enter_context(patch.object(sounddevice, 'InputStream', unavailable_popen))

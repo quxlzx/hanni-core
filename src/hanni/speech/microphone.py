@@ -40,7 +40,11 @@ class MicrophoneDevice:
 def _sounddevice() -> Any:
     try:
         import sounddevice as sd
-    except ImportError as exc:  # pragma: no cover - depends on optional package
+    except Exception as exc:
+        # Import can fail as ImportError (package absent), OSError (PortAudio
+        # library absent) or PortAudioError (library present but Pa_Initialize
+        # fails at import with no audio server — e.g. headless Linux). All of
+        # these mean the speech stack's dependency is unavailable.
         raise SpeechDependencyError(
             'sounddevice is not installed; run `.\\scripts\\setup_speech.ps1` or `pip install -e ".[speech]"`'
         ) from exc
