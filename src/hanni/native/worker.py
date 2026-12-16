@@ -265,8 +265,12 @@ def run(db_path, task_id, catalog):
         # Automatic skill credit requires a CLEAN voluntary stop: a truncated,
         # filtered, iteration-limited, forced-final or otherwise interrupted
         # answer may still be reviewable, but it must not teach the router —
-        # a saved route silently influences the next task (R4 · H37).
+        # a saved route silently influences the next task (R4 · H37). A
+        # recovered forced reply after an empty stop also carries
+        # forced_final_replies > 0: the fallback rescued the task, it did not
+        # earn the router's trust (R5 · H38).
         if (completed and not result.get('interrupted') and result.get('stop_reason') is None
+                and not int((result.get('stats') or {}).get('forced_final_replies') or 0)
                 and not regenerate_only and not cancelled()):
             read_names = [a['arguments'].get('name') for a in actions if a['spec']['name'] == 'skill_read'
                           and (a.get('receipt') or {}).get('ok') is True]

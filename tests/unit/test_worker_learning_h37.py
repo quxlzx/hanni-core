@@ -42,7 +42,11 @@ def _run_worker(tmp, finish):
                                    context={}, windows_tools=[]))["id"]
     store.event(tid, "Fixture started", state="running")
 
-    client = Script(response("lookup"), response(None, "Synthetic answer", finish))
+    if finish == "forced_after_empty":
+        client = Script(response("lookup"), response(None, ""),
+                        response(None, "Recovered reply"))
+    else:
+        client = Script(response("lookup"), response(None, "Synthetic answer", finish))
     client.max_tokens = 512
     agent = MagicMock()
     agent.workspace = Path(tmp)
@@ -97,3 +101,13 @@ def test_h37_filtered_answer_does_not_learn_the_skill():
     with TemporaryDirectory() as tmp:
         task, routes = _run_worker(tmp, "content_filter")
         assert routes == [], (task["state"], routes)
+
+
+def test_h38_forced_answer_after_empty_stop_does_not_learn_the_skill():
+    # R5 · H38: an empty stop rescued by the forced-final fallback keeps its
+    # answer for review, but the fallback must not teach the router.
+    with TemporaryDirectory() as tmp:
+        task, routes = _run_worker(tmp, "forced_after_empty")
+        assert routes == [], (task["state"], task.get("result"), routes)
+        assert task["result"]["stats"]["forced_final_replies"] == 1
+        assert "Recovered reply" in task["result"]["model_claims"]

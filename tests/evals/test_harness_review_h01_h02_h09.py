@@ -273,6 +273,53 @@ def test_h36_control_parallel_results_in_reverse_order_still_rescore():
     assert out['results'][0]['corrected_passed'] is True
 
 
+def test_h39_missing_case_fingerprint_with_changed_fixture_is_rejected():
+    case, previous = _prior_row()
+    stale = copy.deepcopy(previous)
+    stale['results'][0].pop('case_fingerprint', None)
+    changed = copy.deepcopy(case)
+    changed['results']['google_calendar.agenda']['data'] = {'events': []}
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [changed], stale)
+    assert 'fingerprint' in str(exc.value)
+
+
+def test_h40_trailing_contradictory_assistant_turn_is_rejected():
+    case, previous = _prior_row()
+    padded = copy.deepcopy(previous)
+    padded['results'][0]['transcript'].append(
+        {'role': 'assistant', 'content': 'Correction: the calendar is empty'})
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], padded)
+    assert 'final-answer turns' in str(exc.value) or 'follow the saved final answer' in str(exc.value)
+
+
+def test_h41_duplicate_ids_in_one_batch_are_rejected():
+    case = scenario('DIAG-018')
+    row = evaluate_scenario(build_default_host(), ScriptedModel(
+        [call('device.disk_health'), call('process.top_disk_io'),
+         ModelTurn('Disk health looks fine; OneDrive.exe has heavy disk I/O and may be slowing loading.')]), case)
+    assert row['passed']
+    seq = row['transcript']
+    call_msgs = [m for m in seq if m.get('tool_calls')]
+    tool_msgs = [m for m in seq if m.get('role') == 'tool']
+    batch = {"role": "assistant", "content": "", "tool_calls": [
+        {"id": "pc-shared", "type": "function",
+         "function": {"name": m["name"],
+                      "arguments": json.dumps(row["calls"][i]["arguments"])}}
+        for i, m in enumerate(tool_msgs)]}
+    for m in tool_msgs:
+        m["tool_call_id"] = "pc-shared"
+    head = seq[:seq.index(call_msgs[0])]
+    final = [m for m in seq if m.get("role") == "assistant" and not m.get("tool_calls")][-1]
+    row["transcript"] = head + [batch] + tool_msgs + [final]
+    previous = {'max_tool_rounds': 3, 'max_tool_calls_per_case': 8,
+                'summary': {'task_success_rate': 100.0}, 'results': [copy.deepcopy(row)]}
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], previous)
+    assert 'duplicate or missing tool-call IDs' in str(exc.value)
+
+
 def test_h29_second_result_for_one_call_is_rejected():
     case, previous = _prior_row()
     extra = copy.deepcopy(previous)

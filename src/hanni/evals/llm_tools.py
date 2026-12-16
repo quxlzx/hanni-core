@@ -684,6 +684,15 @@ def _saved_pairing_problem(prior):
                 return (f"{role} turn begins while tool call {unanswered!r} is still "
                         'unanswered — observations cannot follow a later turn')
             if role == 'assistant':
+                batch_ids = [raw.get('id') for raw in message.get('tool_calls', ())]
+                if batch_ids and (any(not call_id for call_id in batch_ids)
+                                  or len(set(batch_ids)) != len(batch_ids)):
+                    # One batch sharing a call ID makes result pairing depend
+                    # on arrival order — which observation belongs to which
+                    # call becomes unprovable (H41). Distinct IDs across
+                    # separate turns stay compatible.
+                    return ('assistant batch uses duplicate or missing tool-call IDs; '
+                            'result pairing is ambiguous — rerun the trial')
                 for raw in message.get('tool_calls', ()):
                     call_id = raw.get('id')
                     wire = (raw.get('function') or {}).get('name')
@@ -692,6 +701,18 @@ def _saved_pairing_problem(prior):
     if any(pending[call_id] for call_id in pending):
         missing = next(call_id for call_id in pending if pending[call_id])
         return f'call {missing!r} has no tool message carrying its result'
+    # The replay consumes exactly one terminal assistant answer. Any other
+    # content-bearing assistant turn — appended "correction" or orphan —
+    # would be silently ignored by replay while still sitting in the saved
+    # evidence (H40).
+    answer_turns = [i for i, m in enumerate(prior.get('transcript', ()))
+                    if m.get('role') == 'assistant' and not m.get('tool_calls')]
+    if len(answer_turns) != 1:
+        return (f'transcript holds {len(answer_turns)} final-answer turns; the replay '
+                'can only account for one — rerun the trial')
+    if answer_turns[0] != len(prior.get('transcript', ())) - 1:
+        return ('assistant turns follow the saved final answer; the replay cannot '
+                'account for them — rerun the trial')
     recorded = prior.get('calls', [])
     if len(transcript_calls) != len(recorded):
         return (f'transcript advertises {len(transcript_calls)} tool calls '
@@ -753,7 +774,11 @@ def rescore_saved_report(host, cases, previous):
         if 'rubric_version' not in prior:
             raise ValueError(f"{case['id']}: saved report predates rubric versioning and may have been "
                              'graded under different rules — rerun the trial instead of rescoring it')
-        if prior.get('case_fingerprint') and prior['case_fingerprint'] != _fingerprint(case):
+        if not prior.get('case_fingerprint'):
+            raise ValueError(f"{case['id']}: saved report carries no case fingerprint — fixture "
+                             'identity cannot be established, so stale observations could be '
+                             'reused; rerun the trial instead of rescoring it')
+        if prior['case_fingerprint'] != _fingerprint(case):
             raise ValueError(f"{case['id']}: scenario fixture changed since the saved run; "
                              'saved observations are incompatible — rerun the trial instead of rescoring')
         pairing_problem = _saved_pairing_problem(prior)
