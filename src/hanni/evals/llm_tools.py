@@ -324,6 +324,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                 {'role': 'user', 'content': case['query']}]
     calls, observed, argument_errors, hallucinations, unnecessary = [], [], [], [], []
     usage, unknown_usage = {}, False
+    usage_missing, usage_turns = set(), []
     successful_calls: set[tuple[str, str]] = set()
     stopped, answer, runtime_error, rounds, forced_final = False, '', None, 0, False
     if decision.status == 'blocked':
@@ -336,8 +337,22 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
             turn = client.complete_with_tools(messages, tools=[t.openai_schema() for t in tools], temperature=0)
             if not turn.usage:
                 unknown_usage = True
-            for key, value in turn.usage.items():
-                usage[key] = usage.get(key, 0) + value
+            # H44: aggregate per turn. A response's explicit total may only
+            # cover that response; derive each turn's missing total only when
+            # both components exist, and track missing fields independently so
+            # one turn's report cannot mask another's tokens.
+            turn_usage = {'prompt_tokens': turn.usage.get('prompt_tokens'),
+                          'completion_tokens': turn.usage.get('completion_tokens'),
+                          'total_tokens': turn.usage.get('total_tokens')}
+            if (turn_usage['total_tokens'] is None and turn_usage['prompt_tokens'] is not None
+                    and turn_usage['completion_tokens'] is not None):
+                turn_usage['total_tokens'] = turn_usage['prompt_tokens'] + turn_usage['completion_tokens']
+            usage_turns.append(turn_usage)
+            for field, value in turn_usage.items():
+                if value is None:
+                    usage_missing.add(field)
+                else:
+                    usage[field] = usage.get(field, 0) + value
             if not turn.tool_calls:
                 if ledger.pending and round_index + 1 < max_rounds:
                     messages.append({'role':'assistant', 'content':turn.content or ''})
@@ -433,11 +448,14 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
             answer = client.chat(messages)
             stopped = bool(answer)
             unknown_usage = True  # chat() does not expose usage
+            usage_turns.append({'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None})
+            usage_missing.update(('prompt_tokens', 'completion_tokens', 'total_tokens'))
     except (ModelClientError, ValueError, TypeError) as exc:
         runtime_error = str(exc)
     elapsed = (time.perf_counter() - started) * 1000
-    if not unknown_usage and 'total_tokens' not in usage and ('prompt_tokens' in usage or 'completion_tokens' in usage):
-        usage['total_tokens'] = usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0)
+    for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+        if field in usage_missing:
+            usage.pop(field, None)
     called = {c['capability'] for c in calls if c.get('result_ok')}
     attempted = {c['capability'] for c in calls if 'capability' in c}
     selection_pass = required <= attempted and all(attempted.intersection(g) for g in groups) and not hallucinations
@@ -527,12 +545,12 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                 execution_layer='blocked policy' if decision.status == 'blocked' else 'synthetic only',
                 execution_failures=failures,
                 unexpected_execution_failures=sorted(unexpected_failures), stopped=stopped,
-                latency_ms=round(elapsed, 2), tokens_generated=usage.get('completion_tokens') if not unknown_usage else None,
-                prompt_tokens=usage.get('prompt_tokens') if not unknown_usage else None,
-                completion_tokens=usage.get('completion_tokens') if not unknown_usage else None,
-                total_tokens=usage.get('total_tokens') if not unknown_usage else None,
+                latency_ms=round(elapsed, 2), tokens_generated=usage.get('completion_tokens'),
+                prompt_tokens=usage.get('prompt_tokens'),
+                completion_tokens=usage.get('completion_tokens'),
+                total_tokens=usage.get('total_tokens'),
                 tool_rounds=rounds, total_tool_calls=len(calls), forced_final=forced_final,
-                usage=usage, runtime_error=runtime_error, final_answer=answer,
+                usage=usage, usage_turns=usage_turns, runtime_error=runtime_error, final_answer=answer,
                 answer_checks=grading, calls=calls, transcript=messages,
                 completion_ledger=ledger.to_dict(),
                 expected={'required_tools':sorted(required), 'required_any_tools':[sorted(g) for g in groups],
@@ -551,7 +569,8 @@ def summarize(results):
         families[family] = {'scenarios':len(subset), 'task_success_rate':round(100*sum(r['passed'] for r in subset)/len(subset),2),
                             'average_score':round(sum(r['score'] for r in subset)/len(subset),2)}
     latencies=numeric('latency_ms'); calls=numeric('total_tool_calls')
-    measured=[r for r in results if r.get('completion_tokens') is not None and r.get('latency_ms',0)>0]
+    measured=[r for r in results if r.get('completion_tokens') is not None and r.get('prompt_tokens') is not None
+              and r.get('total_tokens') is not None and r.get('latency_ms',0)>0]
     token_rate=round(1000*sum(r['completion_tokens'] for r in measured)/sum(r['latency_ms'] for r in measured),2) if measured else None
     return {'total_scenarios':len(results), 'task_success_rate':rate(lambda r:r['passed']),
             'forced_final_rate':rate(lambda r: bool(r.get('forced_final'))),
@@ -813,18 +832,22 @@ def rescore_saved_report(host, cases, previous):
                              f"but the replay reconstructs {new_turns} — the record contains turns "
                              'the replay does not consume (added, dropped or rewritten answer turns); '
                              'rerun the trial')
-        # Prompt identity (R7 · H42): the saved system/user instructions must
-        # be exactly what the replay reconstructed (policy text, the case
-        # query and any legitimate harness reminder turns). A record whose
-        # saved instructions were replaced cannot be trusted for scoring.
-        prior_prompt = [m.get('content') for m in prior.get('transcript', ())
-                        if m.get('role') in ('system', 'user')]
-        new_prompt = [m.get('content') for m in new.get('transcript', ())
-                      if m.get('role') in ('system', 'user')]
+        # Prompt identity (R7/R8 · H42): the position, role and content of
+        # every instruction message (system/user/developer) must be exactly
+        # what the replay reconstructed (policy text, the case query and any
+        # legitimate harness reminder turns). Reordering an instruction past
+        # its tool results, flipping its role, injecting an unexpected
+        # instruction role, or replacing its text all break evidence trust.
+        prior_prompt = [(i, m.get('role'), m.get('content'))
+                        for i, m in enumerate(prior.get('transcript', ()))
+                        if m.get('role') in ('system', 'user', 'developer')]
+        new_prompt = [(i, m.get('role'), m.get('content'))
+                      for i, m in enumerate(new.get('transcript', ()))
+                      if m.get('role') in ('system', 'user', 'developer')]
         if prior_prompt != new_prompt:
-            raise ValueError(f"{case['id']}: saved system/user instructions differ from the "
-                             'reconstructed prompt — the saved instructions in the record do not '
-                             'match what the replay used; rerun the trial')
+            raise ValueError(f"{case['id']}: saved instruction sequence (position, role or content) "
+                             'differs from the reconstructed prompt — the saved instructions in '
+                             'the record do not match what the replay used; rerun the trial')
         if bool(prior.get('forced_final')) != bool(new['forced_final']):
             raise ValueError(f"{case['id']}: saved forced_final flag does not match the replay "
                              'reconstruction — evidence integrity is unresolved; rerun the trial')

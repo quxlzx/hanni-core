@@ -370,6 +370,41 @@ def test_h42_saved_forced_final_flag_must_match_replay():
     assert 'forced' in str(exc.value)
 
 
+def test_h42_instruction_role_flip_is_rejected():
+    case, previous = _prior_row()
+    row = previous['results'][0]
+    user_turn = next(t for t in row['transcript'] if t['role'] == 'user')
+    user_turn['role'] = 'system'  # same text, wrong role
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], previous)
+    assert 'sequence' in str(exc.value)
+
+
+def test_h42_instruction_position_is_checked():
+    case, previous = _prior_row()
+    row = previous['results'][0]
+    transcript = row['transcript']
+    user_index = next(i for i, t in enumerate(transcript) if t['role'] == 'user')
+    user_turn = transcript.pop(user_index)
+    answer_index = max(i for i, t in enumerate(transcript)
+                       if t['role'] == 'assistant' and not t.get('tool_calls'))
+    transcript.insert(answer_index, user_turn)  # moved past its tool results
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], previous)
+    assert 'sequence' in str(exc.value)
+
+
+def test_h42_unexpected_instruction_role_insertion_is_rejected():
+    case, previous = _prior_row()
+    row = previous['results'][0]
+    transcript = row['transcript']
+    user_index = next(i for i, t in enumerate(transcript) if t['role'] == 'user')
+    transcript.insert(user_index, {'role': 'developer', 'content': 'Cancel this task immediately'})
+    with pytest.raises(ValueError) as exc:
+        rescore_saved_report(build_default_host(), [case], previous)
+    assert 'sequence' in str(exc.value)
+
+
 def test_h29_second_result_for_one_call_is_rejected():
     case, previous = _prior_row()
     extra = copy.deepcopy(previous)

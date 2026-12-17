@@ -391,3 +391,34 @@ def test_exposed_alternative_gets_synthetic_result_without_execution(monkeypatch
     assert report['calls'][0]['result']['ok']
     assert not report['passed']
     assert 'MODEL_TOOL_SELECTION_FAILURE' in report['failure_classification']
+
+
+@pytest.mark.parametrize('name,first,second,expect', [
+    # (prompt, completion, total, token_rate_cases) from the R8 H44 table.
+    ('full', dict(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+     dict(prompt_tokens=200, completion_tokens=8, total_tokens=208),
+     (300, 18, 318, 1)),
+    ('derived', dict(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+     dict(prompt_tokens=200, completion_tokens=8),
+     (300, 18, 318, 1)),
+    ('partial', dict(prompt_tokens=100, completion_tokens=10, total_tokens=110),
+     dict(prompt_tokens=200),
+     (300, None, None, 0)),
+    ('completion', dict(completion_tokens=10), dict(completion_tokens=8),
+     (None, 18, None, 0)),
+    ('empty', dict(prompt_tokens=100, completion_tokens=10, total_tokens=110), {},
+     (None, None, None, 0)),
+    ('explicit', dict(total_tokens=110), dict(total_tokens=208),
+     (None, None, 318, 0)),
+])
+def test_h44_usage_aggregates_per_turn(name, first, second, expect):
+    from dataclasses import replace as _replace
+    from hanni.evals.llm_tools import summarize
+    case = scenario('CAL-001')
+    turns = [_replace(call('google_calendar.agenda'), usage=first),
+             ModelTurn('Chemistry lesson is on your calendar.', usage=second)]
+    report = evaluate_scenario(build_default_host(), ScriptedModel(turns), case)
+    assert report['passed'], name  # verdicts stay identical to pre-fix runs
+    got = (report['prompt_tokens'], report['completion_tokens'],
+           report['total_tokens'], summarize([report])['token_rate_cases'])
+    assert got == expect, (name, got)

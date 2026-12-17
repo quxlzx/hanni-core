@@ -40,13 +40,18 @@ class MicrophoneDevice:
 def _sounddevice() -> Any:
     try:
         import sounddevice as sd
-    except Exception as exc:
-        # Import can fail as ImportError (package absent), OSError (PortAudio
-        # library absent) or PortAudioError (library present but Pa_Initialize
-        # fails at import with no audio server — e.g. headless Linux). All of
-        # these mean the speech stack's dependency is unavailable.
+    except ImportError as exc:  # pragma: no cover - depends on optional package
         raise SpeechDependencyError(
             'sounddevice is not installed; run `.\\scripts\\setup_speech.ps1` or `pip install -e ".[speech]"`'
+        ) from exc
+    except Exception as exc:
+        # H43: the package imported but the PortAudio backend is unusable —
+        # the native library is absent (OSError at import) or PortAudio
+        # failed to initialize (e.g. PortAudioError with no audio server on
+        # a headless host). That is backend unavailability, not a missing
+        # Python package; keep the underlying cause visible.
+        raise SpeechDependencyError(
+            f'the PortAudio audio backend is unavailable: {exc}'
         ) from exc
     return sd
 
