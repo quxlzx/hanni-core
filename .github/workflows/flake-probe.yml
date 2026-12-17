@@ -33,5 +33,10 @@ jobs:
               tests/integration/test_campaign6_scheduling_contracts.py \
               tests/integration/test_campaign9_resilience_cross_boundary.py \
               || echo "ITERATION-$i-FAILED"
-          done
+          done | tee probe-output.txt
           echo "probe complete"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-output
+          path: probe-output.txt
