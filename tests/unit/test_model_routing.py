@@ -42,7 +42,8 @@ def reply(content=''):
 def test_routes_resolve_only_to_declared_models(tmp_path, monkeypatch):
     write_config(tmp_path, monkeypatch)
     assert routing.resolve('short_extraction') == {'model': 'small-extractor', 'deadline_seconds': 120,
-                                                   'token_allowance': 4096, 'pilot_read_only': True}
+                                                   'token_allowance': 4096, 'pilot_read_only': True,
+                                                   'strict_usage': False}
     assert routing.resolve('unclassified') is None and routing.resolve(None) is None
 
 
@@ -70,7 +71,7 @@ def test_delegate_persists_route_and_rejects_prompt_endpoints(tmp_path, monkeypa
         child = store.get(result['data']['job_id'])
         persisted = child['request']['context']['route']
         assert persisted == {'task_class': 'short_extraction', 'model': 'small-extractor', 'deadline_seconds': 120,
-                             'token_allowance': 4096, 'pilot_read_only': True, 'attempt': 1}
+                             'token_allowance': 4096, 'pilot_read_only': True, 'strict_usage': False, 'attempt': 1}
         # The logical action id is deterministic per parent call, so a
         # retry of the same call carries the same identity.
         assert child['key'].startswith('child-')
@@ -320,5 +321,122 @@ def test_rejected_output_never_reaches_the_parent(tmp_path, monkeypatch):
         observed = parent_agent.execute('agent_job', {'id': child['id'], 'action': 'result'}, 'check')
         assert observed['ok'] and observed['data']['state'] == 'failed'
         assert 'SYNTHETIC-SECRET-ANSWER' not in json.dumps(observed)
+    finally:
+        store.close()
+
+
+def _budget_reply(content, usage, tool_call=False):
+    message = {'role': 'assistant', 'content': content}
+    if tool_call:
+        message['tool_calls'] = [{'id': 'c1', 'type': 'function',
+                                  'function': {'name': 'lookup', 'arguments': '{}'}}]
+    return {'message': message, 'usage': usage}
+
+
+@pytest.mark.parametrize('allowance,expected', [(400, 'two'), (35, 'bounded'), (20, 'single')])
+def test_loop_token_budget_bounds_every_request(allowance, expected):
+    # R3 · H51: the loop tracks remaining spend per request — output caps
+    # shrink with the prompt cost reserved, and no request starts once the
+    # allowance is exhausted.
+    from hanni.native.loop import run_loop
+    caps = []
+
+    class Client:
+        max_tokens = 256
+
+        def chat(self, messages, tools):
+            caps.append(self.max_tokens)
+            if len(caps) == 1:
+                return _budget_reply('', {'prompt_tokens': 12, 'completion_tokens': 8}, tool_call=True)
+            return _budget_reply('finished', {'prompt_tokens': 10, 'completion_tokens': 5})
+
+    result = run_loop(Client(), system_prompt='sys', user_message='go',
+                      tool_specs=[spec('lookup')],
+                      execute=lambda name, args, receipt: {'ok': True, 'data': {'value': 'x'}},
+                      max_iterations=4, token_budget={'allowance': allowance, 'spent': 0})
+    stats = result['stats']
+    if expected == 'two':
+        assert caps == [256, 256] and stats['usage_tokens'] == 35 and stats['model_requests'] == 2
+    elif expected == 'bounded':
+        assert caps[0] <= 35 and stats['usage_tokens'] <= 35
+        assert len(caps) == 1 or caps[1] <= 15
+    else:
+        assert len(caps) == 1 and result['stop_reason'] == 'token_budget'
+        assert stats['usage_tokens'] == 20
+
+
+@pytest.mark.parametrize('allowance,state', [(15, 'failed'), (40, 'review_required')])
+def test_aggregate_only_usage_counts_once(tmp_path, monkeypatch, allowance, state):
+    # R3 · H51: a provider that reports only total_tokens must still cost
+    # the route that many tokens; the aggregate is never double-counted.
+    doc = deepcopy(CONFIG)
+    doc['routes']['short_extraction']['token_allowance'] = allowance
+    write_config(tmp_path, monkeypatch, doc)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            return {'message': {'content': 'Extracted and summarized'}, 'usage': {'total_tokens': 20}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        child = store.submit('total-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'],
+                        'route': {**routing.resolve('short_extraction'),
+                                  'task_class': 'short_extraction', 'attempt': 1}},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        done = store.get(child['id'])
+        assert done['state'] == state, (done['state'], done.get('error'), done.get('result'))
+        assert (done.get('result') or {}).get('route_spend_tokens') == 20
+        claims = (done.get('result') or {}).get('model_claims', '')
+        assert claims == '' if state == 'failed' else 'Extracted and summarized' in claims
+    finally:
+        store.close()
+
+
+def test_strict_route_rejects_unreported_usage(tmp_path, monkeypatch):
+    doc = deepcopy(CONFIG)
+    doc['routes']['short_extraction']['strict_usage'] = True
+    write_config(tmp_path, monkeypatch, doc)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            return {'message': {'content': 'Extracted and summarized'}, 'usage': {}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        child = store.submit('strict-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'],
+                        'route': {**routing.resolve('short_extraction'),
+                                  'task_class': 'short_extraction', 'attempt': 1}},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        done = store.get(child['id'])
+        assert done['state'] == 'failed' and done.get('error') == 'usage_unreported_strict_route'
+        assert (done.get('result') or {}).get('model_claims') == ''
     finally:
         store.close()

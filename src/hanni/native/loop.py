@@ -135,10 +135,26 @@ def failure_category(exc):
     return 'other'
 
 
+def usage_spent(usage):
+    """Canonical per-request spend: a valid complete breakdown first,
+    otherwise a valid aggregate total; None when usage is unreported.
+    Never adds the aggregate on top of a breakdown. (R3 · H51)"""
+    if not isinstance(usage, dict):
+        return None
+    parts = [usage.get('prompt_tokens'), usage.get('completion_tokens')]
+    if all(type(value) is int and value >= 0 for value in parts):
+        return sum(parts)
+    total = usage.get('total_tokens')
+    if type(total) is int and total >= 0:
+        return total
+    return None
+
+
 def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
              tool_specs: list[dict], execute: Callable[[str, dict, str], dict],
              max_iterations: int = 12, budget_seconds: float = 900.0,
              context_budget_tokens: int | None = 24000,
+             token_budget: dict | None = None,
              on_event: Callable[[str], None] | None = None,
              on_progress: Callable[[dict], None] | None = None,
              cancelled: Callable[[], bool] | None = None,
@@ -148,6 +164,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
              discovery_names: frozenset = frozenset()) -> dict:
     """Return final claims, interruption state, returned reasoning, and measured stats."""
     started = time.monotonic()
+    base_max = getattr(client, 'max_tokens', None)
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
     messages: list[dict] = [
@@ -162,6 +179,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     category = None
     reasoning = []
     stats = {'model_requests': 0, 'provider_attempts': 0, 'provider_failures': 0,
+             'usage_tokens': None, 'usage_unknown_replies': 0,
              'prompt_tokens': None, 'completion_tokens': None,
              'last_prompt_tokens': None, 'last_completion_tokens': None,
              'model_seconds': 0.0, 'backoff_seconds': 0.0, 'tool_seconds': 0.0,
@@ -332,6 +350,13 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             stats['last_' + key] = value if type(value) is int and value >= 0 else None
             if type(value) is int and value >= 0:
                 stats[key] = (stats[key] or 0) + value
+        spent = usage_spent(usage)
+        if spent is not None:
+            stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
+            if token_budget is not None:
+                token_budget['spent'] = token_budget.get('spent', 0) + spent
+        else:
+            stats['usage_unknown_replies'] += 1
         timings = reply.get('timings') or {}
         if not isinstance(timings, dict):
             timings = {}
@@ -358,6 +383,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     for iteration in range(0 if stop_reason else max_iterations):
         iterations = iteration + 1
         reply = None
+        # R3 · H51: no model request may start once the routed allowance is
+        # exhausted; the check belongs to the loop, not only to attempt
+        # construction, because one attempt can hold many requests.
+        if token_budget is not None and token_budget.get('spent', 0) >= token_budget['allowance']:
+            stop_reason = 'token_budget'
+            interrupted = True
+            failure = {'error': 'The routed token allowance was exhausted before the next model request.'}
+            break
         if on_event:
             on_event(f"native loop: request {iterations}/{max_iterations}")
         try:
@@ -389,6 +422,18 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                         f'{context_budget_base}-token budget; protected messages no longer '
                         'fit beside the advertised menu.')
             checkpoint()
+            if token_budget is not None:
+                # The per-request prompt cost is accounted when usage is
+                # reported, so the outstanding remaining balance already
+                # reserves it; the output cap shrinks to that remainder.
+                remaining = token_budget['allowance'] - token_budget.get('spent', 0)
+                if remaining < 1:
+                    stop_reason = 'token_budget'
+                    interrupted = True
+                    failure = {'error': 'The remaining routed allowance cannot cover the next prompt.'}
+                    break
+                if isinstance(base_max, int):
+                    client.max_tokens = min(base_max, max(1, remaining))
             request_started = time.monotonic()
             reply = request_model(schemas or None)
             # The advertised set is frozen for this response: a menu staged
@@ -409,6 +454,11 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                         value = usage.get(key)
                         if type(value) is int and value >= 0:
                             stats[key] = (stats[key] or 0) + value
+                    spent = usage_spent(usage)
+                    if spent is not None:
+                        stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
+                        if token_budget is not None:
+                            token_budget['spent'] = token_budget.get('spent', 0) + spent
             stop_reason = ('storage_failure' if isinstance(exc, CheckpointStorage) else
                            'cancelled' if isinstance(exc, InterruptedError) else
                            'context_overflow' if isinstance(exc, ContextOverflow) else
@@ -603,6 +653,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                  'time_budget': 'Task time limit reached. Review saved receipts before continuing.',
                  'context_overflow': 'The protected task context exceeds the model budget. Reduce the input or increase the configured context.',
                  'provider_failure': 'The inference provider failed. Progress and action receipts were saved; no completed actions were replayed.',
+                 'token_budget': 'The routed token allowance was exhausted; usage and receipts were saved and the partial answer was not accepted.',
                  'iteration_limit': 'The iteration limit was reached. Review saved progress before continuing.',
                  'storage_failure': 'Progress could not be persisted; the last valid checkpoint and receipts were preserved. This run is not a success — review storage before retrying.'}.get(stop_reason, 'Task interrupted.')
         if failure and stop_reason == 'provider_failure':

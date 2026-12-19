@@ -38,7 +38,8 @@ def routes(config_path=None) -> dict:
     for task_class, route in declared.items():
         if not isinstance(task_class, str) or not 1 <= len(task_class) <= 48:
             raise ValueError(f'Routing key {task_class!r} is not a bounded task-class name.')
-        if not isinstance(route, dict) or set(route) - {'model', 'deadline_seconds', 'token_allowance', 'pilot_read_only'}:
+        if not isinstance(route, dict) or set(route) - {'model', 'deadline_seconds', 'token_allowance', 'pilot_read_only',
+                                                 'strict_usage'}:
             raise ValueError(f'Route for {task_class!r} carries unknown or missing fields.')
         model = route.get('model')
         if not isinstance(model, str) or model not in models:
@@ -46,16 +47,20 @@ def routes(config_path=None) -> dict:
         deadline = route.get('deadline_seconds', 900)
         allowance = route.get('token_allowance', MAX_TOKEN_ALLOWANCE)
         pilot = route.get('pilot_read_only', True)
+        strict = route.get('strict_usage', False)
         # Policy booleans are explicit (R4 · H49): YAML empty values, zero
         # and the string "false" all coerce silently in unsafe directions.
         if not isinstance(pilot, bool):
             raise ValueError(f'Route for {task_class!r} requires pilot_read_only to be an explicit boolean.')
+        if not isinstance(strict, bool):
+            raise ValueError(f'Route for {task_class!r} requires strict_usage to be an explicit boolean.')
         if not isinstance(deadline, int) or not 1 <= deadline <= MAX_DEADLINE_SECONDS:
             raise ValueError(f'Route for {task_class!r} has a deadline outside 1..{MAX_DEADLINE_SECONDS}.')
         if not isinstance(allowance, int) or not 1 <= allowance <= MAX_TOKEN_ALLOWANCE:
             raise ValueError(f'Route for {task_class!r} has a token allowance outside 1..{MAX_TOKEN_ALLOWANCE}.')
         resolved[task_class] = {'model': model, 'deadline_seconds': deadline,
-                                'token_allowance': allowance, 'pilot_read_only': pilot}
+                                'token_allowance': allowance, 'pilot_read_only': pilot,
+                                'strict_usage': strict}
     return resolved
 
 

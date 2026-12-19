@@ -129,6 +129,9 @@ def run(db_path, task_id, catalog):
                           if route and route.get('deadline_epoch') is not None
                           else (task['created'] + route['deadline_seconds'] if route else None))
         route_allowance = route.get('token_allowance') if route else None
+        # R3 · H51: one shared budget object across the loop, retries and
+        # fallback; the loop updates it per request, not per attempt.
+        token_budget = {'allowance': route_allowance, 'spent': 0} if isinstance(route_allowance, int) else None
         overdue = lambda: bool(deadline_epoch) and time.time() > deadline_epoch
         cancelled = lambda: store.get(task_id)['state'] in TERMINAL or overdue()
         agent = AgentTools(store, task, specs, cancelled=cancelled)
@@ -272,13 +275,11 @@ def run(db_path, task_id, catalog):
         attempts = []
 
         def clamp_to_allowance(active_client):
-            # R2 · H51: both clients — routed and fallback — pass through
-            # the same budget check, with prior attempts' spend deducted.
-            if isinstance(route_allowance, int):
-                spent = sum(((outcome.get('stats') or {}).get(key) or 0)
-                            for outcome in attempts for key in ('prompt_tokens', 'completion_tokens'))
-                active_client.max_tokens = min(getattr(active_client, 'max_tokens', route_allowance),
-                                               max(1, route_allowance - spent))
+            # R2/R3 · H51: both clients — routed and fallback — pass through
+            # the same budget check, with prior spend deducted.
+            if token_budget is not None:
+                active_client.max_tokens = min(getattr(active_client, 'max_tokens', token_budget['allowance']),
+                                               max(1, token_budget['allowance'] - token_budget.get('spent', 0)))
             return active_client
         clamp_to_allowance(client)
 
@@ -290,7 +291,8 @@ def run(db_path, task_id, catalog):
                                on_event=lambda text: store.event(task_id, text, state="running"),
                                on_progress=lambda progress: store.progress(task_id, progress),
                                cancelled=cancelled, on_checkpoint=checkpoint, get_updates=background_updates,
-                               discovery_names=frozenset({discovery_schema["function"]["name"]}))
+                               discovery_names=frozenset({discovery_schema["function"]["name"]}),
+                               token_budget=token_budget)
             attempts.append(outcome)
             return outcome
         result = attempt(client)
@@ -321,7 +323,7 @@ def run(db_path, task_id, catalog):
         # required — a claims-only answer is reviewable on its own. A budget
         # interruption is still reviewable when the forced final turn produced
         # an answer; the human sees the answer plus the interruption event.
-        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow', 'storage_failure'} and bool(claims.strip()) and (
+        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow', 'storage_failure', 'token_budget'} and bool(claims.strip()) and (
             not result["interrupted"] or bool(actions))
         # R4 · H51: routed deadlines and token allowances are enforced at
         # acceptance (and via the cancelled hook mid-run). Usage is recorded
@@ -329,12 +331,18 @@ def run(db_path, task_id, catalog):
         route_violation = None
         route_spend = 0
         if route:
-            route_spend = sum(((outcome.get('stats') or {}).get(key) or 0)
-                              for outcome in attempts for key in ('prompt_tokens', 'completion_tokens'))
+            # Canonical spend: per-request usage (breakdown or aggregate),
+            # never the aggregate double-counted with its breakdown.
+            route_spend = sum((outcome.get('stats') or {}).get('usage_tokens') or 0 for outcome in attempts)
+            unknown_usage = sum((outcome.get('stats') or {}).get('usage_unknown_replies') or 0 for outcome in attempts)
             if overdue():
                 route_violation = 'route_deadline_exceeded'
             elif isinstance(route.get('token_allowance'), int) and route_spend > route['token_allowance']:
                 route_violation = 'token_allowance_exceeded'
+            elif route.get('strict_usage') and unknown_usage:
+                # A strict route treats unreported usage as a violation
+                # rather than trusting an uncountable reply.
+                route_violation = 'usage_unreported_strict_route'
             if route_violation:
                 # R2 · H51: rejected output is quarantined. Usage, reason
                 # and receipts survive; the answer itself never reaches a
