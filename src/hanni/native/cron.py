@@ -72,6 +72,8 @@ class CronStore:
             db.execute('CREATE TABLE IF NOT EXISTS runs(task_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, '
                        'scheduled_for REAL NOT NULL, conversation TEXT NOT NULL, title TEXT NOT NULL, delivered INTEGER NOT NULL DEFAULT 0)')
             db.execute('CREATE INDEX IF NOT EXISTS runs_delivery ON runs(delivered,scheduled_for)')
+            db.execute('CREATE TABLE IF NOT EXISTS slot_claims(job_id TEXT NOT NULL, scheduled_for REAL NOT NULL, '
+                       'claimed_at REAL NOT NULL, PRIMARY KEY(job_id,scheduled_for))')
             db.execute('CREATE TABLE IF NOT EXISTS deleted_jobs(id TEXT PRIMARY KEY)')
 
     def _tx(self):
@@ -167,6 +169,38 @@ class CronStore:
     def due(self, now: float) -> list[dict]:
         return [j for j in self.list() if j["enabled"] and j["next_run"] <= now]
 
+    def claim_slot(self, job_id: str, slot: float) -> bool:
+        """Atomically win one due slot before any task is submitted.
+
+        The claim re-reads the job inside the transaction: a pause, delete
+        or schedule edit that won the race invalidates the unclaimed slot
+        and this returns False. A slot claimed earlier is retryable until
+        it is marked delivered — the deterministic submission key makes
+        that retry idempotent (crash between claim and submit, or a
+        rewound next_run, redelivers the same task instead of a second one).
+        A DELIVERED slot whose pointer never advanced (interrupted between
+        the run record and the advance in an earlier version) is repaired
+        here: the schedule pointer moves forward without submitting a new
+        task, so the timer cannot stall after a restart.
+        """
+        with self._tx() as db:
+            job = db.execute('SELECT enabled FROM jobs WHERE id=? AND next_run=?', (job_id, slot)).fetchone()
+            if job is None or not job[0]:
+                return False
+            delivered = db.execute('SELECT 1 FROM runs WHERE job_id=? AND scheduled_for=? AND delivered=1',
+                                   (job_id, slot)).fetchone()
+            if delivered:
+                schedule = db.execute('SELECT cadence,interval_seconds,at_time,timezone,weekday '
+                                      'FROM jobs WHERE id=? AND next_run=?', (job_id, slot)).fetchone()
+                if schedule is not None:
+                    due = next_run(schedule[0], schedule[1], schedule[2], schedule[3], schedule[4],
+                                   max(time.time(), slot), previous=slot)
+                    db.execute('UPDATE jobs SET next_run=? WHERE id=?', (due, job_id))
+                return False
+            db.execute('INSERT OR IGNORE INTO slot_claims(job_id,scheduled_for,claimed_at) VALUES(?,?,?)',
+                       (job_id, slot, time.time()))
+            return True
+
     def advance(self, job_id: str, slot: float, task_id: str) -> None:
         with self._tx() as db:
             row = db.execute('SELECT interval_seconds,cadence,at_time,timezone,weekday FROM jobs WHERE id=? AND next_run=?', (job_id, slot)).fetchone()
@@ -193,12 +227,23 @@ def submit_due(store: CronStore, tasks, now: float) -> list[str]:
                    "context": {"local_runtime": {"auto_approve": job["auto_approve"]},
                                'scheduled_job_id': job['id'], 'conversation_id': job['conversation'],
                                'scheduled_for': job['next_run'], 'timezone': job['timezone']}}
+        if not store.claim_slot(job['id'], job['next_run']):
+            continue  # a pause, delete, edit or rival scheduler won this slot
         task = tasks.submit(f"cron-{job['id']}-{int(job['next_run'])}", payload)
+        # Run record AND pointer advance commit in one cron transaction: an
+        # interruption can never leave a delivered slot that the job still
+        # points at, which is how a timer used to stall after a restart.
         with store._tx() as db:
             db.execute('INSERT OR IGNORE INTO runs(task_id,job_id,scheduled_for,conversation,title) VALUES(?,?,?,?,?)',
                        (task['id'], job['id'], job['next_run'], job['conversation'], job['title']))
-        store.advance(job["id"], job["next_run"], task["id"])
-        submitted.append(task["id"])
+            row = db.execute('SELECT interval_seconds,cadence,at_time,timezone,weekday FROM jobs '
+                             'WHERE id=? AND next_run=?', (job['id'], job['next_run'])).fetchone()
+            if row is not None:
+                due = next_run(row[1], row[0], row[2], row[3], row[4], max(time.time(), job['next_run']),
+                               previous=job['next_run'])
+                db.execute('UPDATE jobs SET next_run=?, last_task_id=? WHERE id=?',
+                           (due, task['id'], job['id']))
+        submitted.append(task['id'])
     return submitted
 
 

@@ -44,6 +44,15 @@ def _sounddevice() -> Any:
         raise SpeechDependencyError(
             'sounddevice is not installed; run `.\\scripts\\setup_speech.ps1` or `pip install -e ".[speech]"`'
         ) from exc
+    except Exception as exc:
+        # H43: the package imported but the PortAudio backend is unusable —
+        # the native library is absent (OSError at import) or PortAudio
+        # failed to initialize (e.g. PortAudioError with no audio server on
+        # a headless host). That is backend unavailability, not a missing
+        # Python package; keep the underlying cause visible.
+        raise SpeechDependencyError(
+            f'the PortAudio audio backend is unavailable: {exc}'
+        ) from exc
     return sd
 
 

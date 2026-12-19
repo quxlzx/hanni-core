@@ -41,7 +41,12 @@ dependencies = [
     # Resolve existing GGUF/projector cache files for the configured vision model.
     "huggingface-hub>=0.23,<2",
     # Official Model Context Protocol SDK (current stable v2 line).
-    "mcp>=2.2,<3",
+    # 2.4.0 (released 2026-12-18) breaks streamable_http session recovery on
+    # Windows runners: identical fixtures fail 10/10 under 2.4.0 and 0/10
+    # under 2.3.0 (PR #3 probe runs 50431098314 vs 50434657463). Registry
+    # re-registration is fine under 2.4.0; post-recovery CALLS fail. Widen
+    # only after verifying a 2.4.x fix on Windows.
+    "mcp>=2.2,<2.4",
     # Guarded MCP HTTP transport pins verified DNS addresses while preserving TLS.
     "httpx2>=2.5,<3",
     "httpcore2>=2.5,<3",

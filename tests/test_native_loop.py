@@ -84,7 +84,8 @@ class NativeLoopTests(unittest.TestCase):
             if name == "discover":
                 return {"ok": True, "data": {"replacement_menu": replacement}}
             return {"ok": True, "data": {}}
-        out = run_loop(client, system_prompt="s", user_message="u", tool_specs=[spec("discover")], execute=execute)
+        out = run_loop(client, system_prompt="s", user_message="u", tool_specs=[spec("discover")], execute=execute,
+                       discovery_names=frozenset({"discover"}))
         self.assertEqual(executed, ["discover", "new_tool"])
         self.assertEqual(out["claims"], "ok")
 

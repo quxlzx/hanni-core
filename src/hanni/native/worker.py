@@ -8,6 +8,7 @@ delegating to an installed Hermes AIAgent.
 """
 import json
 import sys
+import time
 from pathlib import Path
 
 from .loop import run_loop
@@ -62,6 +63,15 @@ SYSTEM_PROMPT = (
 )
 
 
+def route_model(route):
+    """Resolve a persisted route against the owner model configuration.
+
+    Only model ids declared in the owner file are selectable; endpoints are
+    never taken from task or prompt content.
+    """
+    return load_model(model_id=route['model'])
+
+
 def run(db_path, task_id, catalog):
     store = TaskStore(db_path)
     phase = "discovery"
@@ -89,6 +99,11 @@ def run(db_path, task_id, catalog):
             if not isinstance(allowed_tools, list):
                 raise ValueError('Child scope is missing.')
             specs = [s for s in specs if s['name'] in allowed_tools and s['name'] != 'delegate_task']
+        route = task['request']['context'].get('route')
+        if route and route.get('pilot_read_only', True):
+            # Routing pilot keeps remote writes disabled until measurements
+            # justify widening the class (improvement plan item 3).
+            specs = [s for s in specs if is_read(s, {}) or s['name'] in {'working_state', 'agent_job', 'session_search'}]
         if len(specs) > 160:
             raise ValueError("Tool menu exceeds bound.")
         by_name = {spec["name"]: spec for spec in specs}
@@ -98,8 +113,27 @@ def run(db_path, task_id, catalog):
 
         phase = "provider_resolution"
         model = load_model()
+        route = task['request']['context'].get('route')
+        if route:
+            try:
+                routed = route_model(route)
+            except Exception:
+                store.event(task_id, f"Routed model {route['model']!r} unavailable; running on the supervisor selection.")
+            else:
+                model = routed
+                store.event(task_id, f"Child routed to {route['model']!r} (class {route['task_class']!r}, attempt {route.get('attempt', 1)}, allowance {route.get('token_allowance')} tokens).")
         client = NativeClient(model)
-        cancelled = lambda: store.get(task_id)['state'] in TERMINAL
+        # Deadline derives from the child's durable created timestamp so a
+        # stable retry of the same call reuses the same budget (H51).
+        deadline_epoch = (route.get('deadline_epoch')
+                          if route and route.get('deadline_epoch') is not None
+                          else (task['created'] + route['deadline_seconds'] if route else None))
+        route_allowance = route.get('token_allowance') if route else None
+        # R3 · H51: one shared budget object across the loop, retries and
+        # fallback; the loop updates it per request, not per attempt.
+        token_budget = {'allowance': route_allowance, 'spent': 0} if isinstance(route_allowance, int) else None
+        overdue = lambda: bool(deadline_epoch) and time.time() > deadline_epoch
+        cancelled = lambda: store.get(task_id)['state'] in TERMINAL or overdue()
         agent = AgentTools(store, task, specs, cancelled=cancelled)
         agent_names = {s['name'] for s in agent_tool_specs()}
 
@@ -237,13 +271,43 @@ def run(db_path, task_id, catalog):
             return updates
 
         model_input = ([{'type': 'text', 'text': user_message}, *image_refs] if image_refs else user_message)
-        result = run_loop(client, system_prompt=system_prompt, user_message=model_input,
-                          task_anchor=task['request']['prompt'],
-                          tool_specs=[] if regenerate_only else selected, execute=runtime.call,
-                          context_budget_tokens=compression_threshold(model, client.max_tokens),
-                          on_event=lambda text: store.event(task_id, text, state="running"),
-                          on_progress=lambda progress: store.progress(task_id, progress),
-                          cancelled=cancelled, on_checkpoint=checkpoint, get_updates=background_updates)
+
+        attempts = []
+
+        def clamp_to_allowance(active_client):
+            # R2/R3 · H51: both clients — routed and fallback — pass through
+            # the same budget check, with prior spend deducted.
+            if token_budget is not None:
+                active_client.max_tokens = min(getattr(active_client, 'max_tokens', token_budget['allowance']),
+                                               max(1, token_budget['allowance'] - token_budget.get('spent', 0)))
+            return active_client
+        clamp_to_allowance(client)
+
+        def attempt(active_client):
+            outcome = run_loop(active_client, system_prompt=system_prompt, user_message=model_input,
+                               task_anchor=task['request']['prompt'],
+                               tool_specs=[] if regenerate_only else selected, execute=runtime.call,
+                               context_budget_tokens=compression_threshold(model, active_client.max_tokens),
+                               on_event=lambda text: store.event(task_id, text, state="running"),
+                               on_progress=lambda progress: store.progress(task_id, progress),
+                               cancelled=cancelled, on_checkpoint=checkpoint, get_updates=background_updates,
+                               discovery_names=frozenset({discovery_schema["function"]["name"]}),
+                               token_budget=token_budget)
+            attempts.append(outcome)
+            return outcome
+        result = attempt(client)
+        # R4 · H50: a routed provider failing at transport level before any
+        # side effect gets exactly one bounded retry on the supervisor
+        # selection. Permission denials and runs that already dispatched
+        # actions never fall back; uncertain writes are never replayed.
+        # R2 · H50: only transient transport failures are eligible. A policy
+        # denial (401/403/451) or a malformed response must NOT replay the
+        # same input on another model; zero supervisor calls then.
+        if (route and result.get('stop_reason') == 'provider_failure'
+                and result.get('failure_category') == 'connection'
+                and not store.get(task_id)['actions'] and not overdue()):
+            store.event(task_id, f"Routed provider {route['model']!r} failed on transport; retrying the untouched request once on the supervisor selection.")
+            result = attempt(clamp_to_allowance(NativeClient(load_model())))
 
         from hanni.logs.redaction import redact_text
         claims = redact_text(result["claims"][:12000])
@@ -259,9 +323,43 @@ def run(db_path, task_id, catalog):
         # required — a claims-only answer is reviewable on its own. A budget
         # interruption is still reviewable when the forced final turn produced
         # an answer; the human sees the answer plus the interruption event.
-        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow'} and bool(claims.strip()) and (
+        completed = not failed and result.get('stop_reason') not in {'cancelled', 'provider_failure', 'time_budget', 'context_overflow', 'storage_failure', 'token_budget'} and bool(claims.strip()) and (
             not result["interrupted"] or bool(actions))
-        if completed and not regenerate_only and not cancelled():
+        # R4 · H51: routed deadlines and token allowances are enforced at
+        # acceptance (and via the cancelled hook mid-run). Usage is recorded
+        # separately from the rejected answer; the evidence survives review.
+        route_violation = None
+        route_spend = 0
+        if route:
+            # Canonical spend: per-request usage (breakdown or aggregate),
+            # never the aggregate double-counted with its breakdown.
+            route_spend = sum((outcome.get('stats') or {}).get('usage_tokens') or 0 for outcome in attempts)
+            unknown_usage = sum((outcome.get('stats') or {}).get('usage_unknown_replies') or 0 for outcome in attempts)
+            if overdue():
+                route_violation = 'route_deadline_exceeded'
+            elif isinstance(route.get('token_allowance'), int) and route_spend > route['token_allowance']:
+                route_violation = 'token_allowance_exceeded'
+            elif route.get('strict_usage') and unknown_usage:
+                # A strict route treats unreported usage as a violation
+                # rather than trusting an uncountable reply.
+                route_violation = 'usage_unreported_strict_route'
+            if route_violation:
+                # R2 · H51: rejected output is quarantined. Usage, reason
+                # and receipts survive; the answer itself never reaches a
+                # model-facing surface (agent_job summaries, notifications).
+                claims = ''
+                store.event(task_id, f"Routed budget exceeded ({route_violation}: {route_spend} tokens against allowance {route.get('token_allowance')}, deadline {deadline_epoch}); answer not accepted.", state="running")
+                completed = False
+        # Automatic skill credit requires a CLEAN voluntary stop: a truncated,
+        # filtered, iteration-limited, forced-final or otherwise interrupted
+        # answer may still be reviewable, but it must not teach the router —
+        # a saved route silently influences the next task (R4 · H37). A
+        # recovered forced reply after an empty stop also carries
+        # forced_final_replies > 0: the fallback rescued the task, it did not
+        # earn the router's trust (R5 · H38).
+        if (completed and not result.get('interrupted') and result.get('stop_reason') is None
+                and not int((result.get('stats') or {}).get('forced_final_replies') or 0)
+                and not regenerate_only and not cancelled()):
             read_names = [a['arguments'].get('name') for a in actions if a['spec']['name'] == 'skill_read'
                           and (a.get('receipt') or {}).get('ok') is True]
             try:
@@ -275,8 +373,10 @@ def run(db_path, task_id, catalog):
                             "verified_effects": False, "reported_by": "hanni-native",
                             'reasoning': result.get('reasoning', []), 'stats': result.get('stats'),
                             'activity': result.get('activity'), 'stop_reason': result.get('stop_reason'),
+                            'route_spend_tokens': route_spend if route else None,
+                            'route_violation': route_violation if route else None,
                             'failure': result.get('failure')},
-                    error=None if completed else "Required execution evidence is missing or a capability failed.")
+                    error=None if completed else (route_violation or "Required execution evidence is missing or a capability failed."))
     except Exception as exc:
         import traceback
         frames = [{"file": Path(frame.filename).name, "line": frame.lineno, "function": frame.name}

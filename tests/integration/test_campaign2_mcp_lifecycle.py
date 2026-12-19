@@ -186,26 +186,53 @@ def test_connection_failure_returns_no_tools_then_recovers_after_owned_review(tm
 
 def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     hub = owned
+    hub.change(unique=True)
     hub.change(delay=4)
     started = time.monotonic()
     try:
         with pytest.raises((TimeoutError, ToolError)):
-            hub.registry.execute(hub.request('prism.defer_read'))
+            hub.registry.execute(hub.request('prism.defer_read', {'channel': 'primary', 'marker': 'dispatch-1'}))
     finally:
         hub.change(delay=0)
-    assert time.monotonic() - started < 7
+    # The client must never automatically replay the lost dispatch: the
+    # timed-out call appears exactly once in the server ledger.
+    assert sum(1 for row in hub.calls() if row['name'] == 'prism.defer_read') == 1
+    # Bounded timeout path, not a stopwatch contract: the fixture server
+    # sleeps 4s and the client timeout is 3s, but a loaded Windows runner
+    # measured ~10s once the teardown overhead is counted (V14).
+    assert time.monotonic() - started < 16
     if hub.snapshot()['state'] != 'connected':
         assert len(hub.registry.definitions()) == hub.base_count
         assert not any((row['available'] for row in hub.snapshot()['tools']))
         hub.connect()
+    # Completion signal, not a sleep: recovery is not complete until every
+    # approved tool is re-registered and available again. Compare approved
+    # tools against the registry itself (definitions grow past the
+    # pre-approval base count after approval, so base_count is the wrong
+    # yardstick here), and fail loudly if recovery stalls.
+    sync_deadline = time.monotonic() + 10
+    while True:
+        snap = hub.snapshot()
+        tools = snap['tools']
+        if (snap['state'] == 'connected' and tools
+                and all(row['available'] for row in tools)
+                and all(hub.registry.get(row['internal_id']) is not None for row in tools)):
+            break
+        if time.monotonic() >= sync_deadline:
+            raise AssertionError('MCP recovery did not re-register and enable every approved tool '
+                                 'within 10 seconds: '
+                                 + str({row['original_name']: row['available'] for row in hub.snapshot()['tools']}))
+        time.sleep(0.05)
     # The timed-out call may still occupy the single-threaded fixture server
     # for the remainder of its delay; the subject here is that the session
     # recovers, so wait (bounded) for the next call to admit and succeed.
     deadline = time.monotonic() + 10
     while True:
         try:
-            recovered = hub.call('prism.defer_read')
-        except ToolPermissionError:
+            recovered = hub.call('prism.defer_read', {'channel': 'primary', 'marker': 'dispatch-2'})
+        except ToolError:
+            # transient recovery states: permission churn, cancellation of a
+            # call that raced teardown, or a still-resyncing registry
             recovered = None
         if recovered is not None and recovered.ok:
             break
@@ -213,6 +240,36 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
             break
         time.sleep(0.2)
     assert recovered is not None and recovered.ok
+    # Fresh-value proof (plan item 2, hardened per R4 · H52): the recovered
+    # payload's generation AND sequence must match the same result event —
+    # which process returned it, not just that some process minted numbers.
+    # Sequences stay contiguous per generation, and every dispatch (the
+    # timed-out original included) executed exactly server-side once.
+    content = recovered.data['structured_content']
+
+    def result_rows():
+        return [e for e in hub.events() if e['event'] == 'result' and e['name'] == 'prism.defer_read'
+                and 'generation' in e['data']]
+    # R2 · H52: the answer is bound to its dispatch. The recovered payload
+    # must carry marker dispatch-2 and match a result row that carries the
+    # same marker, generation AND sequence — a valid pair lifted from the
+    # timed-out dispatch no longer passes.
+    assert content.get('marker') == 'dispatch-2', content
+    assert any(r['data']['marker'] == 'dispatch-2' and r['data']['generation'] == content['generation']
+               and r['data']['sequence'] == content['sequence'] for r in result_rows()), content
+    assert sum(1 for r in result_rows() if r['data'].get('marker') == 'dispatch-1') <= 1
+    by_generation = {}
+    for row in result_rows():
+        by_generation.setdefault(row['data']['generation'], []).append(row['data']['sequence'])
+    assert all(sorted(seqs) == list(range(1, len(seqs) + 1)) for seqs in by_generation.values())
+    # The delayed original finishes server-side after the client gave up,
+    # except where the SDK propagated the cancellation (stdio): settle, then
+    # require no more executions than dispatches (a replay would mint extra
+    # result rows) and every-but-at-most-one dispatch accounted for.
+    def call_rows():
+        return [row for row in hub.calls() if row['name'] == 'prism.defer_read']
+    eventually(lambda: len(result_rows()) >= len(call_rows()) - 1)
+    assert len(result_rows()) <= len(call_rows())
     hub.change(tool_error=True)
     try:
         result = hub.call('prism.echo_label')

@@ -47,9 +47,16 @@ def test_production_storage_is_unavailable_even_when_application_defaults_are_wr
 def test_hardware_and_capture_launchers_are_disabled():
     with pytest.raises(TestBoundaryBlocked, match='subprocess disabled'):
         subprocess.run(['powershell.exe', '-NoProfile', '-Command', 'exit'], check=True)
-    import sounddevice
-    with pytest.raises(TestBoundaryBlocked, match='microphone'):
-        sounddevice.InputStream()
+    try:
+        import sounddevice
+    except Exception:
+        # Headless Linux: either the library is absent (OSError at import) or
+        # this sounddevice build runs Pa_Initialize during import and fails
+        # with PortAudioError (Exception subclass) when no audio server exists.
+        sounddevice = None
+    if sounddevice is not None:
+        with pytest.raises(TestBoundaryBlocked, match='microphone'):
+            sounddevice.InputStream()
     from PIL import ImageGrab
     with pytest.raises(TestBoundaryBlocked, match='screen capture'):
         ImageGrab.grab()
