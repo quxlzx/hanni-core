@@ -186,6 +186,7 @@ def test_connection_failure_returns_no_tools_then_recovers_after_owned_review(tm
 
 def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     hub = owned
+    hub.change(unique=True)
     hub.change(delay=4)
     started = time.monotonic()
     try:
@@ -193,6 +194,9 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
             hub.registry.execute(hub.request('prism.defer_read'))
     finally:
         hub.change(delay=0)
+    # The client must never automatically replay the lost dispatch: the
+    # timed-out call appears exactly once in the server ledger.
+    assert sum(1 for row in hub.calls() if row['name'] == 'prism.defer_read') == 1
     assert time.monotonic() - started < 7
     if hub.snapshot()['state'] != 'connected':
         assert len(hub.registry.definitions()) == hub.base_count
@@ -233,6 +237,15 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
             break
         time.sleep(0.2)
     assert recovered is not None and recovered.ok
+    # Fresh-value proof (plan 2026-12-18 item 2): the fixture assigns one
+    # sequence number per completed execution, in contiguity, so the
+    # recovered payload matching a unique sequence in the result ledger is
+    # live output — a stale/replayed payload cannot appear before the
+    # execution that mints its number.
+    content = recovered.data['structured_content']
+    seqs = sorted(e['data']['sequence'] for e in hub.events()
+                  if e['event'] == 'result' and e['name'] == 'prism.defer_read')
+    assert seqs == list(range(1, len(seqs) + 1)) and content['sequence'] in seqs and content['generation']
     hub.change(tool_error=True)
     try:
         result = hub.call('prism.echo_label')

@@ -21,6 +21,8 @@ def main():
     args = parser.parse_args()
     args.ledger.with_suffix('.pid').write_text(str(os.getpid()), encoding='utf8')
     records = {}
+    generation = os.urandom(8).hex()
+    sequence = {'n': 0}
 
     def control():
         return json.loads(args.control.read_text(encoding='utf8'))
@@ -84,6 +86,12 @@ def main():
             data = {'calibration': value['calibration'], 'band': band, 'intensity': intensity}
         else:
             return types.CallToolResult(content=[types.TextContent(type='text', text='Unknown local fixture capability.')], isError=True)
+        if current.get('unique'):
+            # Per-call uniqueness (plan 2026-12-18 item 2): a fresh payload
+            # proves live execution; sequence equality with the visible
+            # dispatch count proves no silent replay inside the session.
+            sequence['n'] += 1
+            data = {**data, 'generation': generation, 'sequence': sequence['n']}
         if current.get('invalid_output'):
             data = {'unadvertised': True}
         record('result', name=name, data=data)
