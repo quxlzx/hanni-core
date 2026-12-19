@@ -197,7 +197,10 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     # The client must never automatically replay the lost dispatch: the
     # timed-out call appears exactly once in the server ledger.
     assert sum(1 for row in hub.calls() if row['name'] == 'prism.defer_read') == 1
-    assert time.monotonic() - started < 7
+    # Bounded timeout path, not a stopwatch contract: the fixture server
+    # sleeps 4s and the client timeout is 3s, but a loaded Windows runner
+    # measured ~10s once the teardown overhead is counted (V14).
+    assert time.monotonic() - started < 16
     if hub.snapshot()['state'] != 'connected':
         assert len(hub.registry.definitions()) == hub.base_count
         assert not any((row['available'] for row in hub.snapshot()['tools']))
