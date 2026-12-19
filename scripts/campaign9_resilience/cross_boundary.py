@@ -71,6 +71,10 @@ def bootstrapped_audit_engine(root, record):
         _deadline = _time.monotonic() + 20.0
         while _time.monotonic() < _deadline and not compute._choices({'synthetic'}, 1024):
             _time.sleep(0.005)
+        if not compute._choices({'synthetic'}, 1024):
+            raise TimeoutError('campaign9 fixture setup failed: no admissible trusted worker became '
+                               'visible within 20 seconds — reported as a setup failure, not a case '
+                               'admission or queue-budget result')
         yield (engine, compute, calls, response)
     finally:
         transport.request = original_request

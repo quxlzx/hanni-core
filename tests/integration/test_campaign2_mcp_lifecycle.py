@@ -198,15 +198,23 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
         assert len(hub.registry.definitions()) == hub.base_count
         assert not any((row['available'] for row in hub.snapshot()['tools']))
         hub.connect()
-    # Completion signal, not a sleep: recovery is not 'connected' until the
-    # tool registry has re-synced, otherwise the first post-recovery call is
-    # rejected pre-admission (unknown tool) on loaded runners.
+    # Completion signal, not a sleep: recovery is not complete until every
+    # approved tool is re-registered and available again. Compare approved
+    # tools against the registry itself (definitions grow past the
+    # pre-approval base count after approval, so base_count is the wrong
+    # yardstick here), and fail loudly if recovery stalls.
     sync_deadline = time.monotonic() + 10
-    while time.monotonic() < sync_deadline:
+    while True:
         snap = hub.snapshot()
-        if snap['state'] == 'connected' and len(hub.registry.definitions()) == hub.base_count \
-                and all(row['available'] for row in snap['tools']):
+        tools = snap['tools']
+        if (snap['state'] == 'connected' and tools
+                and all(row['available'] for row in tools)
+                and all(hub.registry.get(row['internal_id']) is not None for row in tools)):
             break
+        if time.monotonic() >= sync_deadline:
+            raise AssertionError('MCP recovery did not re-register and enable every approved tool '
+                                 'within 10 seconds: '
+                                 + str({row['original_name']: row['available'] for row in hub.snapshot()['tools']}))
         time.sleep(0.05)
     # The timed-out call may still occupy the single-threaded fixture server
     # for the remainder of its delay; the subject here is that the session
