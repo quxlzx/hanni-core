@@ -17,22 +17,26 @@ jobs:
           python -m venv .venv
           .venv/Scripts/python -m pip install --upgrade pip
           .venv/Scripts/python -m pip install -e ".[dev,ui-test,teams]"
+          .venv/Scripts/python -m pip install "mcp==2.3.0"
+          .venv/Scripts/python -m pip show mcp | head -2
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --prefix frontend
-      - name: Run the flaky files ten times
+      - name: Run the flaky files ten times with timings
         shell: bash
         run: |
           for i in $(seq 1 10); do
             echo "=== iteration $i ==="
-            .venv/Scripts/python -m pytest -o addopts= -q -p no:cacheprovider \
+            start=$SECONDS
+            .venv/Scripts/python -m pytest -o addopts= -q -p no:cacheprovider --durations=4 \
               tests/integration/test_campaign2_mcp_lifecycle.py \
               tests/integration/test_campaign6_scheduling_contracts.py \
               tests/integration/test_campaign9_resilience_cross_boundary.py \
               || echo "ITERATION-$i-FAILED"
+            echo "ITERATION-$i-ELAPSED=$((SECONDS-start))s"
           done | tee probe-output.txt
           echo "probe complete"
       - if: always()
