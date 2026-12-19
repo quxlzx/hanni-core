@@ -237,15 +237,30 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
             break
         time.sleep(0.2)
     assert recovered is not None and recovered.ok
-    # Fresh-value proof (plan 2026-12-18 item 2): the fixture assigns one
-    # sequence number per completed execution, in contiguity, so the
-    # recovered payload matching a unique sequence in the result ledger is
-    # live output — a stale/replayed payload cannot appear before the
-    # execution that mints its number.
+    # Fresh-value proof (plan item 2, hardened per R4 · H52): the recovered
+    # payload's generation AND sequence must match the same result event —
+    # which process returned it, not just that some process minted numbers.
+    # Sequences stay contiguous per generation, and every dispatch (the
+    # timed-out original included) executed exactly server-side once.
     content = recovered.data['structured_content']
-    seqs = sorted(e['data']['sequence'] for e in hub.events()
-                  if e['event'] == 'result' and e['name'] == 'prism.defer_read')
-    assert seqs == list(range(1, len(seqs) + 1)) and content['sequence'] in seqs and content['generation']
+
+    def result_rows():
+        return [e for e in hub.events() if e['event'] == 'result' and e['name'] == 'prism.defer_read'
+                and 'generation' in e['data']]
+    assert any(r['data']['generation'] == content['generation'] and r['data']['sequence'] == content['sequence']
+               for r in result_rows()), content
+    by_generation = {}
+    for row in result_rows():
+        by_generation.setdefault(row['data']['generation'], []).append(row['data']['sequence'])
+    assert all(sorted(seqs) == list(range(1, len(seqs) + 1)) for seqs in by_generation.values())
+    # The delayed original finishes server-side after the client gave up,
+    # except where the SDK propagated the cancellation (stdio): settle, then
+    # require no more executions than dispatches (a replay would mint extra
+    # result rows) and every-but-at-most-one dispatch accounted for.
+    def call_rows():
+        return [row for row in hub.calls() if row['name'] == 'prism.defer_read']
+    eventually(lambda: len(result_rows()) >= len(call_rows()) - 1)
+    assert len(result_rows()) <= len(call_rows())
     hub.change(tool_error=True)
     try:
         result = hub.call('prism.echo_label')

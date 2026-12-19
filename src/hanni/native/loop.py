@@ -334,6 +334,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         pass  # flags already recorded below; the loop body is skipped
     for iteration in range(0 if stop_reason else max_iterations):
         iterations = iteration + 1
+        reply = None
         if on_event:
             on_event(f"native loop: request {iterations}/{max_iterations}")
         try:
@@ -375,6 +376,16 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             check_active()
         except Exception as exc:
             interrupted = True
+            # A response that already arrived in full is paid for: retain
+            # its usage even when the answer itself must be discarded on
+            # cancellation (R4 · H51).
+            if isinstance(exc, InterruptedError) and isinstance(reply, dict):
+                usage = reply.get('usage') or {}
+                if isinstance(usage, dict):
+                    for key in ('prompt_tokens', 'completion_tokens'):
+                        value = usage.get(key)
+                        if type(value) is int and value >= 0:
+                            stats[key] = (stats[key] or 0) + value
             stop_reason = ('storage_failure' if isinstance(exc, CheckpointStorage) else
                            'cancelled' if isinstance(exc, InterruptedError) else
                            'context_overflow' if isinstance(exc, ContextOverflow) else

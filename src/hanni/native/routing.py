@@ -45,12 +45,17 @@ def routes(config_path=None) -> dict:
             raise ValueError(f'Route for {task_class!r} selects model {model!r} which is not defined in {path}.')
         deadline = route.get('deadline_seconds', 900)
         allowance = route.get('token_allowance', MAX_TOKEN_ALLOWANCE)
+        pilot = route.get('pilot_read_only', True)
+        # Policy booleans are explicit (R4 · H49): YAML empty values, zero
+        # and the string "false" all coerce silently in unsafe directions.
+        if not isinstance(pilot, bool):
+            raise ValueError(f'Route for {task_class!r} requires pilot_read_only to be an explicit boolean.')
         if not isinstance(deadline, int) or not 1 <= deadline <= MAX_DEADLINE_SECONDS:
             raise ValueError(f'Route for {task_class!r} has a deadline outside 1..{MAX_DEADLINE_SECONDS}.')
         if not isinstance(allowance, int) or not 1 <= allowance <= MAX_TOKEN_ALLOWANCE:
             raise ValueError(f'Route for {task_class!r} has a token allowance outside 1..{MAX_TOKEN_ALLOWANCE}.')
         resolved[task_class] = {'model': model, 'deadline_seconds': deadline,
-                                'token_allowance': allowance, 'pilot_read_only': bool(route.get('pilot_read_only', True))}
+                                'token_allowance': allowance, 'pilot_read_only': pilot}
     return resolved
 
 

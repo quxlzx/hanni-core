@@ -6,6 +6,7 @@ validation, and the routing pilot keeps write tools out of reach.
 """
 from copy import deepcopy
 from pathlib import Path
+import time
 
 import pytest
 import yaml
@@ -66,9 +67,9 @@ def test_delegate_persists_route_and_rejects_prompt_endpoints(tmp_path, monkeypa
         result = agent.execute('delegate_task',
                                {'task': 'extract names', 'tools': ['inspect'], 'task_class': 'short_extraction'}, 'c1')
         child = store.get(result['data']['job_id'])
-        assert child['request']['context']['route'] == {
-            'task_class': 'short_extraction', 'model': 'small-extractor', 'deadline_seconds': 120,
-            'token_allowance': 4096, 'pilot_read_only': True, 'attempt': 1}
+        persisted = child['request']['context']['route']
+        assert persisted == {'task_class': 'short_extraction', 'model': 'small-extractor', 'deadline_seconds': 120,
+                             'token_allowance': 4096, 'pilot_read_only': True, 'attempt': 1}
         # The logical action id is deterministic per parent call, so a
         # retry of the same call carries the same identity.
         assert child['key'].startswith('child-')
@@ -85,8 +86,37 @@ def test_delegate_persists_route_and_rejects_prompt_endpoints(tmp_path, monkeypa
         store.close()
 
 
-@pytest.mark.parametrize('routed_available', [True, False])
-def test_worker_selects_routed_model_or_falls_back(tmp_path, monkeypatch, routed_available):
+@pytest.mark.parametrize('value', [None, 0, 1, 'false', 'true'])
+def test_pilot_policy_must_be_an_explicit_boolean(tmp_path, monkeypatch, value):
+    doc = deepcopy(CONFIG)
+    doc['routes']['short_extraction']['pilot_read_only'] = value
+    write_config(tmp_path, monkeypatch, doc)
+    with pytest.raises(ValueError):
+        routing.routes()
+
+
+def test_explicit_pilot_booleans_and_zero_children_on_invalid_policy(tmp_path, monkeypatch):
+    for value in (True, False):
+        doc = deepcopy(CONFIG)
+        doc['routes']['short_extraction']['pilot_read_only'] = value
+        write_config(tmp_path, monkeypatch, doc)
+        assert routing.resolve('short_extraction')['pilot_read_only'] is value
+    doc = deepcopy(CONFIG)
+    doc['routes']['short_extraction']['pilot_read_only'] = 'false'
+    write_config(tmp_path, monkeypatch, doc)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        task = store.submit('parent2', {'origin': 'hanni', 'prompt': 'fan out', 'context': {}, 'windows_tools': []})
+        agent = AgentTools(store, task, [*agent_tool_specs(), spec()], cancelled=lambda: False)
+        with pytest.raises(ValueError):
+            agent.execute('delegate_task', {'task': 'x', 'tools': ['inspect'], 'task_class': 'short_extraction'}, 'c9')
+        assert not [t for t in store.active() if (t['request']['context'] or {}).get('parent_task_id') == task['id']]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('mode', ['healthy', 'offline', 'refused'])
+def test_worker_routes_falls_back_at_selection_and_on_transport(tmp_path, monkeypatch, mode):
     write_config(tmp_path, monkeypatch)
     # Discovery opens a host-relative live catalog if one exists; pin home
     # to the temporary root so the test does not depend on host layout.
@@ -98,7 +128,7 @@ def test_worker_selects_routed_model_or_falls_back(tmp_path, monkeypatch, routed
 
     def fake_load_model(config_path=None, model_id=None, *, output_settings=True):
         selections.append(model_id)
-        if model_id and not routed_available:
+        if model_id and mode == 'offline':
             raise ValueError('offline worker')
         return {'context_length': 65536, 'id': model_id or 'supervisor'}
     monkeypatch.setattr(worker, 'load_model', fake_load_model)
@@ -111,7 +141,9 @@ def test_worker_selects_routed_model_or_falls_back(tmp_path, monkeypatch, routed
             self.model_cfg = model_cfg
 
         def chat(self, messages, tools):
-            menus.append([t['function']['name'] for t in (tools or [])])
+            menus.append((self.model_cfg.get('id'), tuple(t['function']['name'] for t in (tools or []))))
+            if mode == 'refused' and self.model_cfg.get('id') == 'small-extractor':
+                raise ConnectionRefusedError('connection refused by fixture')
             return reply('Extracted and summarized')
     monkeypatch.setattr(worker, 'NativeClient', Client)
     store = TaskStore(tmp_path / 'tasks.sqlite3')
@@ -123,15 +155,74 @@ def test_worker_selects_routed_model_or_falls_back(tmp_path, monkeypatch, routed
             'windows_tools': []})
         worker.run(store.path, child['id'], {'entries': []})
         done = store.get(child['id'])
-        assert done['state'] in worker.TERMINAL or done['state'] == 'completed', done['state']
-        assert selections == [None, 'small-extractor'], done['state']
         events = [e['text'] for e in done['events']]
-        if routed_available:
+        assert selections[:2] == [None, 'small-extractor'], (done['state'], done.get('error'), done.get('result'))
+        assert selections[2:] == ([None] if mode == 'refused' else [])
+        if mode == 'healthy':
+            assert done['state'] == 'review_required', done['state']
+            assert menus[0][0] == 'small-extractor' and all(m[0] == 'small-extractor' for m in menus)
+            assert 'local_write_file' not in menus[-1][1] and 'session_search' in menus[-1][1]
             assert any('Child routed to' in e for e in events)
-        else:
+            # Pilot read-only: the write tool is admitted by the parent
+            # scope but withheld from the routed child's menu.
+        elif mode == 'offline':
+            assert menus and menus[0][0] == 'supervisor'
             assert any('unavailable; running on the supervisor selection' in e for e in events)
-        # Pilot read-only: the write tool is admitted by the parent scope
-        # but withheld from the routed child's menu.
-        assert 'local_write_file' not in menus[-1] and 'session_search' in menus[-1]
+        else:
+            assert any('failed on transport; retrying the untouched request once' in e for e in events)
+            assert menus[-1][0] == 'supervisor' and menus[0][0] == 'small-extractor', menus
+            assert done['state'] == 'review_required', (done['state'], done.get('error'))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('violation', ['deadline', 'allowance', 'healthy'])
+def test_route_budgets_are_enforced_at_acceptance(tmp_path, monkeypatch, violation):
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            if violation == 'deadline':
+                time.sleep(1.25)
+            return {'message': {'content': 'Extracted and summarized'},
+                    'usage': {'prompt_tokens': 20, 'completion_tokens': 0}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+    if violation == 'deadline':
+        route['deadline_seconds'] = 1
+        route['token_allowance'] = 4096
+    elif violation == 'allowance':
+        route['token_allowance'] = 1
+    else:
+        route['token_allowance'] = 4096
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        child = store.submit('budget-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        done = store.get(child['id'])
+        result = done.get('result') or {}
+        if violation == 'healthy':
+            assert done['state'] == 'review_required', done['state']
+            assert result.get('route_violation') is None and result.get('route_spend_tokens') == 20
+        else:
+            expected = 'route_deadline_exceeded' if violation == 'deadline' else 'token_allowance_exceeded'
+            assert done['state'] == 'failed' and done.get('error') == expected, (done['state'], done.get('error'))
+            # Usage is preserved separately from the rejected answer.
+            assert result.get('route_spend_tokens') == 20 and result.get('route_violation') == expected
+            assert 'Extracted and summarized' not in [e['text'] for e in done['events']][-1]
     finally:
         store.close()
