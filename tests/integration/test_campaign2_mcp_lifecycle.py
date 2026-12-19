@@ -198,6 +198,16 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
         assert len(hub.registry.definitions()) == hub.base_count
         assert not any((row['available'] for row in hub.snapshot()['tools']))
         hub.connect()
+    # Completion signal, not a sleep: recovery is not 'connected' until the
+    # tool registry has re-synced, otherwise the first post-recovery call is
+    # rejected pre-admission (unknown tool) on loaded runners.
+    sync_deadline = time.monotonic() + 10
+    while time.monotonic() < sync_deadline:
+        snap = hub.snapshot()
+        if snap['state'] == 'connected' and len(hub.registry.definitions()) == hub.base_count \
+                and all(row['available'] for row in snap['tools']):
+            break
+        time.sleep(0.05)
     # The timed-out call may still occupy the single-threaded fixture server
     # for the remainder of its delay; the subject here is that the session
     # recovers, so wait (bounded) for the next call to admit and succeed.
@@ -205,7 +215,9 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     while True:
         try:
             recovered = hub.call('prism.defer_read')
-        except ToolPermissionError:
+        except ToolError:
+            # transient recovery states: permission churn, cancellation of a
+            # call that raced teardown, or a still-resyncing registry
             recovered = None
         if recovered is not None and recovered.ok:
             break
