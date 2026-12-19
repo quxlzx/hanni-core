@@ -5,6 +5,7 @@ configuration only; prompt-supplied endpoints fail schema and config
 validation, and the routing pilot keeps write tools out of reach.
 """
 from copy import deepcopy
+import json
 from pathlib import Path
 import time
 
@@ -115,7 +116,7 @@ def test_explicit_pilot_booleans_and_zero_children_on_invalid_policy(tmp_path, m
         store.close()
 
 
-@pytest.mark.parametrize('mode', ['healthy', 'offline', 'refused'])
+@pytest.mark.parametrize('mode', ['healthy', 'offline', 'refused', 'denied', 'invalid'])
 def test_worker_routes_falls_back_at_selection_and_on_transport(tmp_path, monkeypatch, mode):
     write_config(tmp_path, monkeypatch)
     # Discovery opens a host-relative live catalog if one exists; pin home
@@ -144,6 +145,13 @@ def test_worker_routes_falls_back_at_selection_and_on_transport(tmp_path, monkey
             menus.append((self.model_cfg.get('id'), tuple(t['function']['name'] for t in (tools or []))))
             if mode == 'refused' and self.model_cfg.get('id') == 'small-extractor':
                 raise ConnectionRefusedError('connection refused by fixture')
+            if mode == 'denied' and self.model_cfg.get('id') == 'small-extractor':
+                import httpx
+                request = httpx.Request('POST', 'http://127.0.0.1:9/chat/completions')
+                raise httpx.HTTPStatusError('synthetic policy denial', request=request,
+                                            response=httpx.Response(403, request=request))
+            if mode == 'invalid' and self.model_cfg.get('id') == 'small-extractor':
+                return {'not-a-message': True}
             return reply('Extracted and summarized')
     monkeypatch.setattr(worker, 'NativeClient', Client)
     store = TaskStore(tmp_path / 'tasks.sqlite3')
@@ -168,10 +176,17 @@ def test_worker_routes_falls_back_at_selection_and_on_transport(tmp_path, monkey
         elif mode == 'offline':
             assert menus and menus[0][0] == 'supervisor'
             assert any('unavailable; running on the supervisor selection' in e for e in events)
-        else:
+        elif mode == 'refused':
             assert any('failed on transport; retrying the untouched request once' in e for e in events)
             assert menus[-1][0] == 'supervisor' and menus[0][0] == 'small-extractor', menus
             assert done['state'] == 'review_required', (done['state'], done.get('error'))
+        else:
+            # R2 · H50: a policy denial or malformed response must NOT
+            # migrate the same input to the supervisor: zero supervisor
+            # requests, and the failure stays visible.
+            assert not any('retrying the untouched request' in e for e in events)
+            assert all(m[0] == 'small-extractor' for m in menus), menus
+            assert done['state'] == 'failed', (done['state'], done.get('error'))
     finally:
         store.close()
 
@@ -224,5 +239,86 @@ def test_route_budgets_are_enforced_at_acceptance(tmp_path, monkeypatch, violati
             # Usage is preserved separately from the rejected answer.
             assert result.get('route_spend_tokens') == 20 and result.get('route_violation') == expected
             assert 'Extracted and summarized' not in [e['text'] for e in done['events']][-1]
+    finally:
+        store.close()
+
+
+def test_fallback_client_keeps_the_remaining_cap(tmp_path, monkeypatch):
+    # R2 · H51: both clients are clamped through the same budget check;
+    # the supervisor fallback must not request 256 under a 40-token class.
+    doc = deepcopy(CONFIG)
+    doc['routes']['short_extraction']['token_allowance'] = 40
+    write_config(tmp_path, monkeypatch, doc)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    caps = []
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            self.model_cfg = model_cfg
+
+        def chat(self, messages, tools):
+            caps.append((self.model_cfg.get('id'), self.max_tokens))
+            if self.model_cfg.get('id') == 'small-extractor':
+                raise ConnectionRefusedError('connection refused by fixture')
+            return reply('Recovered within budget')
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        child = store.submit('cap-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'],
+                        'route': {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        assert caps and all(cap == 40 for _, cap in caps), caps
+    finally:
+        store.close()
+
+
+def test_rejected_output_never_reaches_the_parent(tmp_path, monkeypatch):
+    # R2 · H51: a parent retrieving a budget-rejected child sees the failed
+    # state and receipts, never the rejected answer.
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            return {'message': {'content': 'SYNTHETIC-SECRET-ANSWER'},
+                    'usage': {'prompt_tokens': 20, 'completion_tokens': 0}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        parent = store.submit('privacy-parent', {'origin': 'hanni', 'prompt': 'fan out', 'context': {}, 'windows_tools': []})
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1, 'token_allowance': 1}
+        child = store.submit('privacy-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': parent['id'], 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        done = store.get(child['id'])
+        assert done['state'] == 'failed' and done.get('error') == 'token_allowance_exceeded'
+        assert (done.get('result') or {}).get('route_spend_tokens') == 20
+        assert (done.get('result') or {}).get('model_claims') == ''
+        parent_agent = AgentTools(store, store.get(parent['id']), agent_tool_specs(), cancelled=lambda: False)
+        observed = parent_agent.execute('agent_job', {'id': child['id'], 'action': 'result'}, 'check')
+        assert observed['ok'] and observed['data']['state'] == 'failed'
+        assert 'SYNTHETIC-SECRET-ANSWER' not in json.dumps(observed)
     finally:
         store.close()

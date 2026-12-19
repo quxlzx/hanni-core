@@ -128,12 +128,7 @@ def run(db_path, task_id, catalog):
         deadline_epoch = (route.get('deadline_epoch')
                           if route and route.get('deadline_epoch') is not None
                           else (task['created'] + route['deadline_seconds'] if route else None))
-        if route:
-            # Clamp single-reply size against the allowance (R4 · H51);
-            # cumulative spend is enforced across attempts at acceptance.
-            allowance = route.get('token_allowance')
-            if isinstance(allowance, int):
-                client.max_tokens = min(getattr(client, 'max_tokens', allowance), allowance)
+        route_allowance = route.get('token_allowance') if route else None
         overdue = lambda: bool(deadline_epoch) and time.time() > deadline_epoch
         cancelled = lambda: store.get(task_id)['state'] in TERMINAL or overdue()
         agent = AgentTools(store, task, specs, cancelled=cancelled)
@@ -276,6 +271,17 @@ def run(db_path, task_id, catalog):
 
         attempts = []
 
+        def clamp_to_allowance(active_client):
+            # R2 · H51: both clients — routed and fallback — pass through
+            # the same budget check, with prior attempts' spend deducted.
+            if isinstance(route_allowance, int):
+                spent = sum(((outcome.get('stats') or {}).get(key) or 0)
+                            for outcome in attempts for key in ('prompt_tokens', 'completion_tokens'))
+                active_client.max_tokens = min(getattr(active_client, 'max_tokens', route_allowance),
+                                               max(1, route_allowance - spent))
+            return active_client
+        clamp_to_allowance(client)
+
         def attempt(active_client):
             outcome = run_loop(active_client, system_prompt=system_prompt, user_message=model_input,
                                task_anchor=task['request']['prompt'],
@@ -292,9 +298,14 @@ def run(db_path, task_id, catalog):
         # side effect gets exactly one bounded retry on the supervisor
         # selection. Permission denials and runs that already dispatched
         # actions never fall back; uncertain writes are never replayed.
-        if route and result.get('stop_reason') == 'provider_failure' and not store.get(task_id)['actions'] and not overdue():
+        # R2 · H50: only transient transport failures are eligible. A policy
+        # denial (401/403/451) or a malformed response must NOT replay the
+        # same input on another model; zero supervisor calls then.
+        if (route and result.get('stop_reason') == 'provider_failure'
+                and result.get('failure_category') == 'connection'
+                and not store.get(task_id)['actions'] and not overdue()):
             store.event(task_id, f"Routed provider {route['model']!r} failed on transport; retrying the untouched request once on the supervisor selection.")
-            result = attempt(NativeClient(load_model()))
+            result = attempt(clamp_to_allowance(NativeClient(load_model())))
 
         from hanni.logs.redaction import redact_text
         claims = redact_text(result["claims"][:12000])
@@ -325,6 +336,10 @@ def run(db_path, task_id, catalog):
             elif isinstance(route.get('token_allowance'), int) and route_spend > route['token_allowance']:
                 route_violation = 'token_allowance_exceeded'
             if route_violation:
+                # R2 · H51: rejected output is quarantined. Usage, reason
+                # and receipts survive; the answer itself never reaches a
+                # model-facing surface (agent_job summaries, notifications).
+                claims = ''
                 store.event(task_id, f"Routed budget exceeded ({route_violation}: {route_spend} tokens against allowance {route.get('token_allowance')}, deadline {deadline_epoch}); answer not accepted.", state="running")
                 completed = False
         # Automatic skill credit requires a CLEAN voluntary stop: a truncated,

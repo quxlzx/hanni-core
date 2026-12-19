@@ -113,6 +113,28 @@ def strip_reasoning(text: str) -> str:
     return THINK_BLOCK.sub("", text or "").split("<think>", 1)[0].strip()
 
 
+def failure_category(exc):
+    """Classify provider failures so policy denials never migrate models.
+
+    R2 · H50: transport/connection trouble is eligible for a bounded
+    supervisor fallback; an authorization denial (401/403/451) is a policy
+    answer about THIS input on THIS provider — replaying it elsewhere would
+    route denied content to another model. Malformed responses are their
+    own class: neither transient nor policy.
+    """
+    import httpx
+    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if status in (401, 403, 451):
+        return 'denied'
+    if status in (408, 429, 500, 502, 503, 504, 529):
+        return 'connection'
+    if isinstance(exc, (httpx.TransportError, ConnectionError, TimeoutError)):
+        return 'connection'
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        return 'invalid_response'
+    return 'other'
+
+
 def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
              tool_specs: list[dict], execute: Callable[[str, dict, str], dict],
              max_iterations: int = 12, budget_seconds: float = 900.0,
@@ -137,6 +159,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     final = ""
     stop_reason = None
     failure = None
+    category = None
     reasoning = []
     stats = {'model_requests': 0, 'provider_attempts': 0, 'provider_failures': 0,
              'prompt_tokens': None, 'completion_tokens': None,
@@ -391,6 +414,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                            'context_overflow' if isinstance(exc, ContextOverflow) else
                            'time_budget' if time.monotonic() - started >= budget_seconds else 'provider_failure')
             failure = error_receipt(exc)
+            category = failure_category(exc)
             break
         record(reply, request_started)
         message = reply["message"]
@@ -573,6 +597,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 stop_reason = 'provider_failure'
             interrupted = True
             failure = error_receipt(exc)
+            category = failure_category(exc)
     if not final and stop_reason:
         final = {'cancelled': 'Response cancelled. Completed actions were not reversed.',
                  'time_budget': 'Task time limit reached. Review saved receipts before continuing.',
@@ -586,4 +611,4 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     activity.update(phase=stop_reason or 'complete', tool=None)
     return {"claims": final, "interrupted": interrupted, "iterations": iterations,
             'reasoning': reasoning, 'stats': stats, 'activity': activity,
-            'stop_reason': stop_reason, 'failure': failure}
+            'stop_reason': stop_reason, 'failure': failure, 'failure_category': category}

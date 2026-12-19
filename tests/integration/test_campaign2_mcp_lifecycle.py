@@ -191,7 +191,7 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     started = time.monotonic()
     try:
         with pytest.raises((TimeoutError, ToolError)):
-            hub.registry.execute(hub.request('prism.defer_read'))
+            hub.registry.execute(hub.request('prism.defer_read', {'channel': 'primary', 'marker': 'dispatch-1'}))
     finally:
         hub.change(delay=0)
     # The client must never automatically replay the lost dispatch: the
@@ -229,7 +229,7 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     deadline = time.monotonic() + 10
     while True:
         try:
-            recovered = hub.call('prism.defer_read')
+            recovered = hub.call('prism.defer_read', {'channel': 'primary', 'marker': 'dispatch-2'})
         except ToolError:
             # transient recovery states: permission churn, cancellation of a
             # call that raced teardown, or a still-resyncing registry
@@ -250,8 +250,14 @@ def test_timeout_and_error_results_are_not_success_and_session_recovers(owned):
     def result_rows():
         return [e for e in hub.events() if e['event'] == 'result' and e['name'] == 'prism.defer_read'
                 and 'generation' in e['data']]
-    assert any(r['data']['generation'] == content['generation'] and r['data']['sequence'] == content['sequence']
-               for r in result_rows()), content
+    # R2 · H52: the answer is bound to its dispatch. The recovered payload
+    # must carry marker dispatch-2 and match a result row that carries the
+    # same marker, generation AND sequence — a valid pair lifted from the
+    # timed-out dispatch no longer passes.
+    assert content.get('marker') == 'dispatch-2', content
+    assert any(r['data']['marker'] == 'dispatch-2' and r['data']['generation'] == content['generation']
+               and r['data']['sequence'] == content['sequence'] for r in result_rows()), content
+    assert sum(1 for r in result_rows() if r['data'].get('marker') == 'dispatch-1') <= 1
     by_generation = {}
     for row in result_rows():
         by_generation.setdefault(row['data']['generation'], []).append(row['data']['sequence'])

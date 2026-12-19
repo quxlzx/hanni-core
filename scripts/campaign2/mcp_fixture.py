@@ -92,6 +92,10 @@ def main():
             # dispatch count proves no silent replay inside the session.
             sequence['n'] += 1
             data = {**data, 'generation': generation, 'sequence': sequence['n']}
+        if value.get('marker') is not None:
+            # R2 · H52: each logical dispatch carries a distinct marker the
+            # fixture echoes, so a result is bound to the call that caused it.
+            data = {**data, 'marker': value['marker']}
         if current.get('invalid_output'):
             data = {'unadvertised': True}
         record('result', name=name, data=data)
