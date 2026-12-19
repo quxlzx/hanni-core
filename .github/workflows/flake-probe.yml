@@ -1,4 +1,4 @@
-name: Windows flake probe (disposable)
+name: Windows flake probe x10 (disposable)
 on:
   push:
     branches: ['w-flake-*']
@@ -23,10 +23,10 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --prefix frontend
-      - name: Run the failing files three times
+      - name: Run the flaky files ten times
         shell: bash
         run: |
-          for i in 1 2 3; do
+          for i in $(seq 1 10); do
             echo "=== iteration $i ==="
             .venv/Scripts/python -m pytest -o addopts= -q -p no:cacheprovider \
               tests/integration/test_campaign2_mcp_lifecycle.py \
