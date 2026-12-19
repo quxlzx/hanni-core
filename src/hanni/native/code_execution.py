@@ -85,7 +85,17 @@ def run_code(code, *, runtime, call_id, workspace, cancelled, timeout=60, max_ca
             Path(folder, 'hanni_tools.py').write_text(CLIENT, encoding='utf-8')
             script = Path(folder, 'task.py')
             script.write_text(code, encoding='utf-8')
-            env = {**os.environ, 'HANNI_TOOL_RPC': f'http://127.0.0.1:{server.server_port}/', 'HANNI_TOOL_RPC_KEY': token}
+            env = {'HANNI_TOOL_RPC': f'http://127.0.0.1:{server.server_port}/',
+                   'HANNI_TOOL_RPC_KEY': token, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1'}
+            if os.name == 'nt':
+                for key, value in os.environ.items():
+                    if key.upper() in {'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'SYSTEMDRIVE'}:
+                        env[key] = value
+                env['TEMP'] = env['TMP'] = folder
+            else:
+                env['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+                env['HOME'] = folder
+                env['TMPDIR'] = folder
             if os.name == 'nt':
                 from .lifecycle import WindowsJob
                 job = WindowsJob()
