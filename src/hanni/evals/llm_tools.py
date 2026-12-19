@@ -334,6 +334,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
     try:
         for round_index in range(max_rounds):
             rounds = round_index + 1
+            usage_turns.append(dict.fromkeys(('prompt_tokens', 'completion_tokens', 'total_tokens')))
             turn = client.complete_with_tools(messages, tools=[t.openai_schema() for t in tools], temperature=0)
             if not turn.usage:
                 unknown_usage = True
@@ -347,7 +348,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
             if (turn_usage['total_tokens'] is None and turn_usage['prompt_tokens'] is not None
                     and turn_usage['completion_tokens'] is not None):
                 turn_usage['total_tokens'] = turn_usage['prompt_tokens'] + turn_usage['completion_tokens']
-            usage_turns.append(turn_usage)
+            usage_turns[-1] = turn_usage
             for field, value in turn_usage.items():
                 if value is None:
                     usage_missing.add(field)
@@ -445,16 +446,16 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         if not stopped and len(calls) < max_calls and hasattr(client, 'chat'):
             forced_final = True
             messages.append({'role':'user','content':'Stop calling tools and answer concisely from the tool results already provided.'})
+            usage_turns.append({'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None})
+            usage_missing.update(('prompt_tokens', 'completion_tokens', 'total_tokens'))
             answer = client.chat(messages)
             stopped = bool(answer)
             unknown_usage = True  # chat() does not expose usage
-            usage_turns.append({'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None})
-            usage_missing.update(('prompt_tokens', 'completion_tokens', 'total_tokens'))
     except (ModelClientError, ValueError, TypeError) as exc:
         runtime_error = str(exc)
     elapsed = (time.perf_counter() - started) * 1000
     for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
-        if field in usage_missing:
+        if field in usage_missing or any(turn[field] is None for turn in usage_turns):
             usage.pop(field, None)
     called = {c['capability'] for c in calls if c.get('result_ok')}
     attempted = {c['capability'] for c in calls if 'capability' in c}

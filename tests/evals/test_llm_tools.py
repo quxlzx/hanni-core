@@ -8,7 +8,8 @@ from hanni.evals.llm_tool_catalog import fallback_result
 from hanni.evals.routing import build_default_host as _build_default_host
 from hanni.evals.fixtures import fixture_timezone
 from hanni.cli import build_parser
-from hanni.models.client import ModelToolCall, ModelTurn, _parse_tool_turn
+from hanni.models.client import ModelClientError, ModelToolCall, ModelTurn, _parse_tool_turn
+from dataclasses import replace
 
 class ScriptedModel:
 
@@ -422,3 +423,47 @@ def test_h44_usage_aggregates_per_turn(name, first, second, expect):
     got = (report['prompt_tokens'], report['completion_tokens'],
            report['total_tokens'], summarize([report])['token_rate_cases'])
     assert got == expect, (name, got)
+
+
+class _TimeoutClient:
+    """H45: one scripted provider whose requests can fail mid-run."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.attempts = 0
+
+    def complete_with_tools(self, *args, **kwargs):
+        self.attempts += 1
+        if self.mode == 'first' or (self.attempts == 2 and self.mode == 'second'):
+            raise ModelClientError('fixture timeout')
+        if self.attempts == 1:
+            return replace(call('google_calendar.agenda'),
+                           usage={'prompt_tokens': 100, 'completion_tokens': 10, 'total_tokens': 110})
+        return ModelTurn('Chemistry lesson is on your calendar.',
+                         usage={'prompt_tokens': 200, 'completion_tokens': 8})
+
+    def chat(self, *args):
+        self.attempts += 1
+        if self.mode == 'fallback':
+            raise ModelClientError('fixture timeout')
+        return 'Chemistry lesson is on your calendar.'
+
+
+@pytest.mark.parametrize('mode,expect', [
+    # (usage entries == attempts, total, rate samples, verdict)
+    ('normal', (2, 318, 1, True)),
+    ('first', (1, None, 0, False)),
+    ('second', (2, None, 0, False)),
+    ('forced', (2, None, 0, True)),
+    ('fallback', (2, None, 0, False)),
+])
+def test_h45_interrupted_requests_are_not_rate_samples(mode, expect):
+    from hanni.evals.llm_tools import summarize
+    client = _TimeoutClient(mode)
+    report = evaluate_scenario(build_default_host(), client, scenario('CAL-001'),
+                               max_rounds=1 if mode in ('forced', 'fallback') else 3)
+    entries = report['usage_turns']
+    assert len(entries) == client.attempts == expect[0]  # one entry per attempted generation
+    assert report['total_tokens'] == expect[1]
+    assert summarize([report])['token_rate_cases'] == expect[2]  # zero incomplete rows sampled
+    assert bool(report['passed']) == expect[3]            # verdicts unchanged
