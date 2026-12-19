@@ -251,6 +251,9 @@ def test_external_memory_requires_configured_read_only_registered_tool(agent):
 
 def test_worker_executes_inspect_change_test_with_fresh_readbacks(tmp_path, monkeypatch):
     from hanni.native import worker
+    # Discovery opens a host-relative live catalog if one exists; pin home
+    # to the temporary root so the test does not depend on host layout.
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
     monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
     monkeypatch.setattr(worker, 'load_soul', lambda: '')

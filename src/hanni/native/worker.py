@@ -62,6 +62,15 @@ SYSTEM_PROMPT = (
 )
 
 
+def route_model(route):
+    """Resolve a persisted route against the owner model configuration.
+
+    Only model ids declared in the owner file are selectable; endpoints are
+    never taken from task or prompt content.
+    """
+    return load_model(model_id=route['model'])
+
+
 def run(db_path, task_id, catalog):
     store = TaskStore(db_path)
     phase = "discovery"
@@ -89,6 +98,11 @@ def run(db_path, task_id, catalog):
             if not isinstance(allowed_tools, list):
                 raise ValueError('Child scope is missing.')
             specs = [s for s in specs if s['name'] in allowed_tools and s['name'] != 'delegate_task']
+        route = task['request']['context'].get('route')
+        if route and route.get('pilot_read_only', True):
+            # Routing pilot keeps remote writes disabled until measurements
+            # justify widening the class (improvement plan item 3).
+            specs = [s for s in specs if is_read(s, {}) or s['name'] in {'working_state', 'agent_job', 'session_search'}]
         if len(specs) > 160:
             raise ValueError("Tool menu exceeds bound.")
         by_name = {spec["name"]: spec for spec in specs}
@@ -98,6 +112,15 @@ def run(db_path, task_id, catalog):
 
         phase = "provider_resolution"
         model = load_model()
+        route = task['request']['context'].get('route')
+        if route:
+            try:
+                routed = route_model(route)
+            except Exception:
+                store.event(task_id, f"Routed model {route['model']!r} unavailable; running on the supervisor selection.")
+            else:
+                model = routed
+                store.event(task_id, f"Child routed to {route['model']!r} (class {route['task_class']!r}, attempt {route.get('attempt', 1)}, allowance {route.get('token_allowance')} tokens).")
         client = NativeClient(model)
         cancelled = lambda: store.get(task_id)['state'] in TERMINAL
         agent = AgentTools(store, task, specs, cancelled=cancelled)
