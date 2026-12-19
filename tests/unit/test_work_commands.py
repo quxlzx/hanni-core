@@ -79,6 +79,19 @@ def test_reminder_store_uses_payload_bound_request_id_and_dst_is_not_guessed(com
 
 
 def test_today_combines_real_tasks_and_reminders_with_calendar_and_deadlines(commands, monkeypatch):
+    # Midnight-boundary defense: the relative reminder and the Today view
+    # must share one frozen clock, otherwise a run crossing local midnight
+    # schedules 'in 10 minutes' onto the next date and the view correctly
+    # omits it (observed on Windows CI crossing 2026-12-19 00:00 New York).
+    from hanni.dashboard import work_commands
+    from hanni.tools import reminders as reminder_module
+    anchor = datetime(2026, 6, 1, 12, 0, tzinfo=timezone(timedelta(hours=-4)))
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return anchor.astimezone(tz) if tz else anchor.replace(tzinfo=None)
+    monkeypatch.setattr(work_commands, 'datetime', Frozen)
+    monkeypatch.setattr(reminder_module, 'datetime', Frozen)
     invoke(commands, '/tasks add Finish report | due tomorrow at 5pm')
     invoke(commands, '/remind in 10 minutes Read agenda')
     monkeypatch.setattr(commands.server.features, 'calendar', lambda query: {'available': True, 'events': [
