@@ -1,0 +1,42 @@
+name: dec20 x20 probe (disposable)
+
+on:
+  push:
+    branches: [ w-dec20-x20 ]
+
+jobs:
+  repeat:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          "$VENVBIN/python" -m pip install --upgrade pip
+          "$VENVBIN/python" -m pip install -e ".[dev,ui-test,teams]"
+      - name: Repeat cancellation-path cases 20 times
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          FAILED=0
+          for i in $(seq 1 20); do
+            "$VENVBIN/python" -m pytest -o addopts= -q \
+              "tests/unit/test_model_routing.py::test_dec20_cancellation_paths_preserve_usage_and_receipts[explicit]" \
+              "tests/unit/test_model_routing.py::test_dec20_cancellation_paths_preserve_usage_and_receipts[deadline]" \
+              "tests/unit/test_model_routing.py::test_r8_cancelled_worker_reload_keeps_spend_one_receipt_no_draft" \
+              || { echo "ITERATION-$i-FAILED"; FAILED=$((FAILED+1)); }
+          done
+          echo "PROBE-FAILS: $FAILED/20"
+          test "$FAILED" -eq 0

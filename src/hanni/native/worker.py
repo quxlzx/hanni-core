@@ -330,6 +330,23 @@ def run(db_path, task_id, catalog):
         # separately from the rejected answer; the evidence survives review.
         route_violation = None
         route_spend = 0
+        # Dec-20 · H51: persist completed provider cost to the narrow
+        # usage ledger. This survives explicit cancellation: the task may
+        # already be terminal and event()/progress() correctly refuse
+        # late writes, but spend and settled-action references must still
+        # reconcile for anyone reopening the task. Idempotent per
+        # (attempt, logical request); claims and drafts are never stored.
+        try:
+            settled_actions = [a['id'] for a in store.get(task_id)['actions']
+                               if a['state'] in {'fulfilled', 'settled'}]
+            for attempt_index, outcome in enumerate(attempts):
+                for record in (outcome.get('stats') or {}).get('usage_records') or []:
+                    store.record_usage(task_id, attempt_index, record['request'],
+                                       tokens=record.get('tokens'), unknown=record.get('unknown'),
+                                       actions=settled_actions)
+        except Exception:
+            pass  # the ledger is evidence, not a dependency of the run
+
         if route:
             # Canonical spend: per-request usage (breakdown or aggregate),
             # never the aggregate double-counted with its breakdown.

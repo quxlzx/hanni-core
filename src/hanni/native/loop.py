@@ -217,12 +217,17 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             # path; compact() only needs chat().
             raise ContextOverflow('Compaction may not use the unmetered streaming path.')
 
+    request_seq = [0]  # logical provider-request numbers, metered calls only
+
     def meter_completed_reply(reply):
-        """R8 · H51: a provider call that returned has already been paid
-        for. Meter it at the return, before cancellation, deadlines or
-        validation can discard the answer. One charge per completed
-        response: breakdown else aggregate, never both; unreported usage
-        becomes an unknown reply. Raised dispatches never reach here."""
+        # Dec-20 · H51: a provider call that returned has already been
+        # paid for. Meter it at the return, before cancellation,
+        # deadlines or validation can discard the answer. One charge per
+        # completed response: breakdown else aggregate, never both;
+        # unreported usage becomes an unknown reply. Raised dispatches
+        # never reach here. Each metered call also becomes a logical
+        # provider-request record the worker can persist to the usage
+        # ledger even after the task itself is terminal.
         usage = reply.get('usage') if isinstance(reply, dict) else None
         spent = usage_spent(usage if isinstance(usage, dict) else {})
         if spent is not None:
@@ -231,6 +236,8 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                 token_budget['spent'] = token_budget.get('spent', 0) + spent
         else:
             stats['usage_unknown_replies'] += 1
+        request_seq[0] += 1
+        stats['usage_records'].append({'request': request_seq[0], 'tokens': spent, 'unknown': spent is None})
         return spent
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
@@ -246,7 +253,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     category = None
     reasoning = []
     stats = {'model_requests': 0, 'provider_attempts': 0, 'provider_failures': 0,
-             'usage_tokens': None, 'usage_unknown_replies': 0,
+             'usage_tokens': None, 'usage_unknown_replies': 0, 'usage_records': [],
              'summary_calls': 0, 'summary_usage_tokens': None, 'summary_usage_unknown_replies': 0,
              'prompt_tokens': None, 'completion_tokens': None,
              'last_prompt_tokens': None, 'last_completion_tokens': None,
