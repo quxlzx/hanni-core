@@ -807,3 +807,118 @@ def test_r6_empty_summary_is_charged_once():
 
 
 
+
+
+@pytest.mark.parametrize('path', ['ordinary', 'forced'])
+@pytest.mark.parametrize('case', ['on-time', 'cancel-after-reply', 'second-no-usage',
+                                  'cancel-after-reply-no-usage', 'interrupt-before-return'])
+def test_r8_completed_replies_are_metered_once(path, case):
+    # Brief R8 · H51: metering belongs to the provider call's successful
+    # return, before cancellation/deadline/validation can discard the
+    # answer. Raised dispatches add zero cost.
+    from hanni.native.loop import run_loop
+    state = {'cancel': False, 'calls': 0}
+
+    class Client:
+        max_tokens = 256
+
+        def chat(self, messages, tools):
+            state['calls'] += 1
+            if state['calls'] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'lookup', 'arguments': '{}'}}]},
+                        'usage': {'total_tokens': 20}}
+            if case == 'interrupt-before-return':
+                raise InterruptedError('dispatch interrupted')
+            usage = {'total_tokens': 15} if 'no-usage' not in case else {}
+            if 'cancel' in case:
+                state['cancel'] = True
+            return {'message': {'role': 'assistant', 'content': 'late answer'}, 'usage': usage}
+
+    outcome = run_loop(Client(), system_prompt='sys', user_message='go',
+                       tool_specs=[spec('lookup')],
+                       execute=lambda name, args, receipt: {'ok': True, 'data': {'v': 1}},
+                       max_iterations=1 if path == 'forced' else 4,
+                       cancelled=lambda: state['cancel'],
+                       token_budget={'allowance': 500, 'spent': 0})
+    stats = outcome['stats']
+    if case == 'on-time':
+        assert stats['usage_tokens'] == 35
+        assert outcome['claims'] == 'late answer'
+    elif case == 'interrupt-before-return':
+        assert stats['usage_tokens'] == 20
+        assert stats['usage_unknown_replies'] == 0
+    elif case == 'second-no-usage':
+        assert stats['usage_tokens'] == 20 and stats['usage_unknown_replies'] == 1
+    else:  # cancel-after-reply variants
+        assert outcome['stop_reason'] == 'cancelled'
+        assert 'late answer' not in outcome['claims']
+        expected = 35 if case == 'cancel-after-reply' else None
+        if expected is not None:
+            assert stats['usage_tokens'] == 35, stats
+        else:
+            assert stats['usage_unknown_replies'] == 1, stats
+            assert stats['usage_tokens'] == 20
+
+
+def test_r8_cancelled_worker_reload_keeps_spend_one_receipt_no_draft(tmp_path, monkeypatch):
+    # R8 item 2: after reloading a cancelled routed task from temporary
+    # storage, the recorded spend must match what the provider completed,
+    # receipts must be exactly the executed action, and no draft answer
+    # may appear in claims or checkpoints.
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    import time as _time
+    state = {'calls': 0}
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            state['calls'] += 1
+            if state['calls'] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'session_search',
+                                                                'arguments': json.dumps({'query': 'alpha'})}}]},
+                        'usage': {'total_tokens': 20}}
+            # Return only after the route deadline passed: the provider
+            # completed and must be charged, but the answer is discarded.
+            _time.sleep(0.9)
+            return {'message': {'role': 'assistant', 'content': 'LATE-DRAFT-ANSWER'},
+                    'usage': {'total_tokens': 15}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    store_deadline = [0]
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction',
+                 'attempt': 1, 'deadline_epoch': _time.time() + 0.6}
+        child = store.submit('late-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3')
+        try:
+            done = reopened.get(child['id'])
+            assert done['state'] in {'failed', 'cancelled'}, done['state']
+            result = done.get('result') or {}
+            assert result.get('route_spend_tokens') == 35, (result, done.get('error'))
+            assert 'LATE-DRAFT-ANSWER' not in json.dumps(done)
+            receipts = result.get('receipts') or []
+            assert len(receipts) == 1, receipts
+            action = reopened.action(receipts[0]['action_id'])
+            assert action['state'] == 'fulfilled' and action['spec']['name'] == 'session_search'
+        finally:
+            reopened.close()
+    finally:
+        store.close()

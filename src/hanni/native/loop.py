@@ -204,15 +204,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             finally:
                 if isinstance(previous_cap, int):
                     self.delegate.max_tokens = previous_cap
-            usage = reply.get('usage') if isinstance(reply, dict) else None
-            spent = usage_spent(usage if isinstance(usage, dict) else {})
+            spent = meter_completed_reply(reply)
             if spent is not None:
-                stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
                 stats['summary_usage_tokens'] = (stats['summary_usage_tokens'] or 0) + spent
-                if token_budget is not None:
-                    token_budget['spent'] = token_budget.get('spent', 0) + spent
             else:
-                stats['usage_unknown_replies'] += 1
                 stats['summary_usage_unknown_replies'] += 1
             stats['summary_calls'] += 1
             return reply
@@ -221,6 +216,22 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             # Compaction must not slip past metering through the streaming
             # path; compact() only needs chat().
             raise ContextOverflow('Compaction may not use the unmetered streaming path.')
+
+    def meter_completed_reply(reply):
+        """R8 · H51: a provider call that returned has already been paid
+        for. Meter it at the return, before cancellation, deadlines or
+        validation can discard the answer. One charge per completed
+        response: breakdown else aggregate, never both; unreported usage
+        becomes an unknown reply. Raised dispatches never reach here."""
+        usage = reply.get('usage') if isinstance(reply, dict) else None
+        spent = usage_spent(usage if isinstance(usage, dict) else {})
+        if spent is not None:
+            stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
+            if token_budget is not None:
+                token_budget['spent'] = token_budget.get('spent', 0) + spent
+        else:
+            stats['usage_unknown_replies'] += 1
+        return spent
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
     messages: list[dict] = [
@@ -374,9 +385,11 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             stats['provider_attempts'] += 1
             try:
                 stream = getattr(client, 'chat_stream', None)
-                if callable(stream):
-                    return stream(messages, tools, on_delta=delta)
-                return client.chat(messages, tools)
+                reply = stream(messages, tools, on_delta=delta) if callable(stream) else client.chat(messages, tools)
+                # R8: the answer may still be discarded downstream; the
+                # cost of a completed call is not.
+                meter_completed_reply(reply)
+                return reply
             except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
                 check_active()
                 stats['provider_failures'] += 1
@@ -407,13 +420,9 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             stats['last_' + key] = value if type(value) is int and value >= 0 else None
             if type(value) is int and value >= 0:
                 stats[key] = (stats[key] or 0) + value
-        spent = usage_spent(usage)
-        if spent is not None:
-            stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
-            if token_budget is not None:
-                token_budget['spent'] = token_budget.get('spent', 0) + spent
-        else:
-            stats['usage_unknown_replies'] += 1
+        # R8: canonical spend and the unknown counter are recorded at the
+        # provider call's return (meter_completed_reply), never again here;
+        # prompt/completion above remain display-only counters.
         timings = reply.get('timings') or {}
         if not isinstance(timings, dict):
             timings = {}
@@ -498,21 +507,10 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             check_active()
         except Exception as exc:
             interrupted = True
-            # A response that already arrived in full is paid for: retain
-            # its usage even when the answer itself must be discarded on
-            # cancellation (R4 · H51).
-            if isinstance(exc, InterruptedError) and isinstance(reply, dict):
-                usage = reply.get('usage') or {}
-                if isinstance(usage, dict):
-                    for key in ('prompt_tokens', 'completion_tokens'):
-                        value = usage.get(key)
-                        if type(value) is int and value >= 0:
-                            stats[key] = (stats[key] or 0) + value
-                    spent = usage_spent(usage)
-                    if spent is not None:
-                        stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
-                        if token_budget is not None:
-                            token_budget['spent'] = token_budget.get('spent', 0) + spent
+            # R8: usage for any response that completed was already metered
+            # at the provider call's return; a dispatch that raised adds
+            # zero. No duplicate accounting here (R4's interim block was
+            # exactly the duplication this removes).
             stop_reason = ('storage_failure' if isinstance(exc, CheckpointStorage) else
                            'cancelled' if isinstance(exc, InterruptedError) else
                            'context_overflow' if isinstance(exc, ContextOverflow) else
