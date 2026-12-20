@@ -294,8 +294,13 @@ def run(db_path, task_id, catalog):
             # of a silently cheap total.
             try:
                 store.mark_usage_pending(task_id, attempt_index)
-            except Exception:
-                ledger_failures['n'] += 1
+            except Exception as exc:
+                # R5 item 2: without the pending marker, absence of
+                # completion evidence could masquerade as a final total.
+                # Refuse the provider dispatch entirely rather than run
+                # unaccounted; the terminal task and its settled tools
+                # stay untouched.
+                raise RuntimeError('usage marker unavailable; refusing provider dispatch') from exc
 
             def meter_at_return(request, tokens, unknown):
                 # Persist each completed provider cost at the return,

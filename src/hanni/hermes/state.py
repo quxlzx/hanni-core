@@ -195,11 +195,28 @@ class TaskStore:
         return [json.loads(r[0]) for r in rows]
 
     def usage_totals(self, task_id):
-        records = self.usage_records(task_id)
+        # R5 item 1: rows and markers must come from ONE read snapshot.
+        # A second connection committing between two independent SELECTs
+        # used to let a reader pair 20 tokens with a cleared marker —
+        # a false final total. Inside a transaction (nested) the outer
+        # snapshot already spans both reads; otherwise open a deferred
+        # one, which blocks no writer in WAL mode.
+        with self.lock:
+            nested = self.db.in_transaction
+            if not nested:
+                self.db.execute('BEGIN')
+            try:
+                records = self.usage_records(task_id)
+                pending = self.pending_attempts(task_id)
+                if not nested:
+                    self.db.commit()
+            except BaseException:
+                if not nested:
+                    self.db.rollback()
+                raise
         tokens = sum(r['tokens'] or 0 for r in records)
         unknown = sum(1 for r in records if r.get('unknown'))
         actions = sorted({a for r in records for a in r.get('actions', [])})
-        pending = self.pending_attempts(task_id)
         # Shared reader rule (Dec-20 R3): task['usage'] is canonical for
         # cost and settled action references. A pending attempt means
         # the subtotal is a known lower bound, not the final cost.

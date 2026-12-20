@@ -1164,6 +1164,97 @@ def test_dec20r3_replay_missing_cost_record_twice(tmp_path, monkeypatch):
         store.close()
 
 
+@pytest.mark.parametrize('writer_phase', ['between', 'before', 'after'])
+def test_r5_consistent_read_never_false_final(tmp_path, monkeypatch, writer_phase):
+    # R5 item 1: a reader must never observe a partial subtotal marked
+    # final. Writer commits on a second real connection while a reader
+    # is mid-scan of usage rows and pending markers.
+    db = tmp_path / 'u.sqlite3'
+    reader = TaskStore(db)
+    writer = TaskStore(db)
+    try:
+        reader.record_usage('t', 0, 1, tokens=20)
+        reader.mark_usage_pending('t', 0)
+        if writer_phase == 'before':
+            writer.record_usage('t', 0, 2, tokens=15)
+            writer.clear_usage_pending('t')
+        injected = [False]
+        real_records = TaskStore.usage_records
+
+        def _inject_between(self, task_id):
+            rows = real_records(self, task_id)
+            if self is reader and not injected[0] and writer_phase == 'between':
+                injected[0] = True
+                writer.record_usage('t', 0, 2, tokens=15)
+                writer.clear_usage_pending('t')
+            return rows
+        monkeypatch.setattr(TaskStore, 'usage_records', _inject_between)
+        if writer_phase == 'after':
+            seen = reader.usage_totals('t')
+            writer.record_usage('t', 0, 2, tokens=15)
+            writer.clear_usage_pending('t')
+        else:
+            seen = reader.usage_totals('t')
+        # Only two coherent observations exist: the partial subtotal is
+        # flagged incomplete, or the full total is final.
+        if seen['tokens'] < 35:
+            assert seen['incomplete'] is True, (writer_phase, seen)
+        else:
+            assert seen['incomplete'] is False, (writer_phase, seen)
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_r5_marker_failure_refuses_dispatch(tmp_path, monkeypatch):
+    # R5 item 2: if the pending marker cannot be established, absence of
+    # completion evidence must not masquerade as final: HANNI refuses
+    # the first provider dispatch (zero calls) and keeps terminal state
+    # without replaying tools.
+    import time as _time
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    calls = [0]
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            calls[0] += 1
+            return {'message': {'role': 'assistant', 'content': 'x'}, 'usage': {'total_tokens': 1}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+
+    def _fail_marker(self, task_id, attempt):
+        raise RuntimeError('storage unavailable for pending marker')
+    monkeypatch.setattr(TaskStore, 'mark_usage_pending', _fail_marker)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+        child = store.submit('r5m-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3', recover=True)
+        try:
+            done = reopened.get(child['id'])
+            assert calls[0] == 0, f'marker failure must refuse dispatch, saw {calls[0]} calls'
+            assert done['state'] in {'failed', 'interrupted'}, done['state']
+            assert done['usage']['requests'] == 0 and done['usage']['pending_attempts'] == []
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize('faults', [0, 1, 2, 3, 4, 5])
 def test_dec20r2_write_faults_reconcile_or_mark_incomplete(tmp_path, monkeypatch, faults):
     _dec20r2_fault_case(tmp_path, monkeypatch, faults)
