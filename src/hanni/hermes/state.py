@@ -40,6 +40,11 @@ class TaskStore:
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, key TEXT UNIQUE, hash TEXT, payload TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, task TEXT, payload TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS checkpoints(task TEXT PRIMARY KEY, payload TEXT NOT NULL, updated REAL NOT NULL)')
+        # Dec-20 · H51: a narrow ledger of completed provider cost. It is
+        # written independently of task state, so an explicitly cancelled
+        # task still reconciles spend and settled action references. It
+        # never stores claims, drafts or state transitions.
+        self.db.execute('CREATE TABLE IF NOT EXISTS usage(id TEXT PRIMARY KEY, task TEXT, payload TEXT)')
         self.db.commit()
         if recover:
             with self.transaction():
@@ -70,6 +75,7 @@ class TaskStore:
                 raise
 
     def _save(self, task):
+        task.pop('usage', None)  # derived from the ledger at read time only
         task['updated'] = time.time()
         self.db.execute('UPDATE tasks SET payload=? WHERE id=?', (json.dumps(task), task['id']))
 
@@ -111,7 +117,40 @@ class TaskStore:
             task = json.loads(row[0])
             task['key'] = row[1]
             task['actions'] = [json.loads(r[0]) for r in self.db.execute('SELECT payload FROM actions WHERE task=?', (task_id,))]
+            # Dec-20 · H51: derived at read time from the usage ledger;
+            # _save strips it, so totals always reconcile with records.
+            task['usage'] = self.usage_totals(task_id)
             return task
+
+    def record_usage(self, task_id, attempt, request, *, tokens=None, unknown=False, actions=None):
+        # One idempotent record per (task, attempt, logical provider
+        # request). Cost fields freeze at the first write: repeating the
+        # update may refresh action references but never re-charges.
+        key = digest(['usage', task_id, attempt, request])
+        payload = {'task': task_id, 'attempt': attempt, 'request': request, 'unknown': bool(unknown),
+                   'actions': sorted(set(actions or [])), 'recorded': time.time()}
+        with self.transaction():
+            existing = self.db.execute('SELECT payload FROM usage WHERE id=?', (key,)).fetchone()
+            if existing:
+                previous = json.loads(existing[0])
+                payload['tokens'] = previous.get('tokens')
+                payload['unknown'] = previous.get('unknown')
+                payload['actions'] = sorted(set(previous.get('actions', [])) | set(payload['actions']))
+                self.db.execute('UPDATE usage SET payload=? WHERE id=?', (json.dumps(payload), key))
+                return
+            payload['tokens'] = tokens if (tokens is None or (type(tokens) is int and tokens >= 0)) else None
+            if payload['tokens'] is None:
+                payload['unknown'] = True
+            self.db.execute('INSERT INTO usage VALUES(?,?,?)', (key, task_id, json.dumps(payload)))
+
+    def usage_totals(self, task_id):
+        with self.lock:
+            rows = self.db.execute('SELECT payload FROM usage WHERE task=?', (task_id,)).fetchall()
+        records = [json.loads(r[0]) for r in rows]
+        tokens = sum(r['tokens'] or 0 for r in records)
+        unknown = sum(1 for r in records if r.get('unknown'))
+        actions = sorted({a for r in records for a in r.get('actions', [])})
+        return {'tokens': tokens, 'unknown_replies': unknown, 'requests': len(records), 'actions': actions}
 
     def list(self):
         with self.lock:

@@ -891,17 +891,20 @@ def test_r8_cancelled_worker_reload_keeps_spend_one_receipt_no_draft(tmp_path, m
                                                     'function': {'name': 'session_search',
                                                                 'arguments': json.dumps({'query': 'alpha'})}}]},
                         'usage': {'total_tokens': 20}}
-            # Return only after the route deadline passed: the provider
-            # completed and must be charged, but the answer is discarded.
-            _time.sleep(0.9)
+            # Controlled clock: cross the route deadline by waiting on
+            # the condition itself, never a fixed sleep window, then
+            # return. The provider completed and must be charged; the
+            # answer must be discarded.
+            while _time.time() < deadline_at[0]:
+                _time.sleep(0.01)
             return {'message': {'role': 'assistant', 'content': 'LATE-DRAFT-ANSWER'},
                     'usage': {'total_tokens': 15}}
     monkeypatch.setattr(worker, 'NativeClient', Client)
     store = TaskStore(tmp_path / 'tasks.sqlite3')
-    store_deadline = [0]
+    deadline_at = [_time.time() + 0.6]
     try:
         route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction',
-                 'attempt': 1, 'deadline_epoch': _time.time() + 0.6}
+                 'attempt': 1, 'deadline_epoch': deadline_at[0]}
         child = store.submit('late-child', {
             'origin': 'hanni', 'prompt': 'summarize',
             'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
@@ -910,15 +913,98 @@ def test_r8_cancelled_worker_reload_keeps_spend_one_receipt_no_draft(tmp_path, m
         reopened = TaskStore(tmp_path / 'tasks.sqlite3')
         try:
             done = reopened.get(child['id'])
-            assert done['state'] in {'failed', 'cancelled'}, done['state']
+            assert done['state'] == 'failed', (done['state'], done.get('error'))
             result = done.get('result') or {}
             assert result.get('route_spend_tokens') == 35, (result, done.get('error'))
+            assert done['usage']['tokens'] == 35 and done['usage']['unknown_replies'] == 0
             assert 'LATE-DRAFT-ANSWER' not in json.dumps(done)
             receipts = result.get('receipts') or []
             assert len(receipts) == 1, receipts
             action = reopened.action(receipts[0]['action_id'])
             assert action['state'] == 'fulfilled' and action['spec']['name'] == 'session_search'
+            assert done['usage']['actions'] == [action['id']]
         finally:
             reopened.close()
     finally:
         store.close()
+
+
+def _dec20_cancellation_case(tmp_path, monkeypatch, mode):
+    import time as _time
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    store_ref = []
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            calls[0] += 1
+            if calls[0] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'session_search',
+                                                                'arguments': json.dumps({'query': 'alpha'})}}]},
+                        'usage': {'total_tokens': 20}}
+            if mode == 'explicit':
+                # The owner cancels while the second request is in flight.
+                store_ref[0].cancel(child_id[0])
+            else:
+                while _time.time() < deadline_at[0]:
+                    _time.sleep(0.01)
+            return {'message': {'role': 'assistant', 'content': 'LATE-DRAFT-ANSWER'},
+                    'usage': {'total_tokens': 15}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    calls = [0]
+    deadline_at = [_time.time() + 0.6]
+    child_id = [None]
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    store_ref.append(store)
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+        if mode == 'deadline':
+            route['deadline_epoch'] = deadline_at[0]
+        child = store.submit('dec20-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        child_id[0] = child['id']
+        worker.run(store.path, child['id'], {'entries': []})
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3')
+        try:
+            done = reopened.get(child['id'])
+            expected_state = 'cancelled' if mode == 'explicit' else 'failed'
+            assert done['state'] == expected_state, (done['state'], done.get('error'))
+            usage = done['usage']
+            assert usage['tokens'] == 35, usage
+            assert usage['unknown_replies'] == 0 and usage['requests'] == 2, usage
+            actions = [a for a in done['actions'] if a['state'] == 'fulfilled']
+            assert len(actions) == 1 and actions[0]['spec']['name'] == 'session_search', done['actions']
+            assert usage['actions'] == [actions[0]['id']]
+            assert 'LATE-DRAFT-ANSWER' not in json.dumps(done)
+            checkpoint = reopened.checkpoint(child['id'])
+            assert 'LATE-DRAFT-ANSWER' not in json.dumps(checkpoint)
+            # Idempotence: repeating the ledger update never re-charges.
+            reopened.record_usage(child['id'], 0, 1, tokens=15, actions=[actions[0]['id']])
+            assert reopened.usage_totals(child['id'])['tokens'] == 35
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('mode', ['explicit', 'deadline'])
+def test_dec20_cancellation_paths_preserve_usage_and_receipts(tmp_path, monkeypatch, mode):
+    # Dec-20 review · H51: after explicit cancellation (and the deadline
+    # control), a reopened task must reconcile 35 recorded tokens, one
+    # fulfilled action and one ledger reference, with no late draft in
+    # the task or checkpoint.
+    _dec20_cancellation_case(tmp_path, monkeypatch, mode)

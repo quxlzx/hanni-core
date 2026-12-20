@@ -77,26 +77,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
-          "$VENVBIN/python" - <<'PY' || true
-          import glob, os, re, xml.etree.ElementTree as ET
-          first = None
-          for path in glob.glob('.pytest-work/assistant-harness/ci/**/pytest.xml', recursive=True):
-              try:
-                  root = ET.parse(path).getroot()
-              except Exception:
-                  continue
-              for tc in root.iter('testcase'):
-                  bad = list(tc.iter('failure')) + list(tc.iter('error'))
-                  if bad and first is None:
-                      stage = re.sub(r'[^\x20-\x7e]', '?', (bad[0].get('message') or '').split('\n')[0])[:200]
-                      first = (f"{tc.get('classname')}::{tc.get('name')}", stage)
-          if first:
-              print('FIRST-FAILURE: %s | %s' % first)
-              summary = os.environ.get('GITHUB_STEP_SUMMARY')
-              if summary:
-                  with open(summary, 'a', encoding='utf-8') as out:
-                      out.write('First failure: `%s` — %s\n' % first)
-          PY
+          "$VENVBIN/python" scripts/ci_first_failure.py .pytest-work/assistant-harness/ci || true
 
       - name: Retain assistant harness evidence
         if: always()
