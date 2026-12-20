@@ -929,6 +929,246 @@ def test_r8_cancelled_worker_reload_keeps_spend_one_receipt_no_draft(tmp_path, m
         store.close()
 
 
+class _InterruptSim(BaseException):
+    # Dec-20 R3 · H51: simulates control-flow interruption (worker death)
+    # outside the ordinary exception handlers, between provider return
+    # and ledger write.
+    pass
+
+
+def _dec20r3_case(tmp_path, monkeypatch, stop, cancel):
+    import time as _time
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    writes = {'n': 0}
+
+    def _faulty_record_usage(self, task_id, attempt, request, **kw):
+        # The review companion interrupts the post-run refresh writes
+        # (meter-time writes carry no action references).
+        if 'actions' not in kw:
+            return _REAL_RECORD(self, task_id, attempt, request, **kw)
+        writes['n'] += 1
+        if stop == 'before_first' and writes['n'] == 1:
+            raise _InterruptSim('interrupted before first ledger write')
+        if stop == 'before_second' and writes['n'] == 2:
+            raise _InterruptSim('interrupted before second ledger write')
+        return _REAL_RECORD(self, task_id, attempt, request, **kw)
+
+    _REAL_RECORD = TaskStore.record_usage
+    monkeypatch.setattr(TaskStore, 'record_usage', _faulty_record_usage)
+    child_id = [None]
+    calls = [0]
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            calls[0] += 1
+            if calls[0] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'session_search',
+                                                                'arguments': json.dumps({'query': 'alpha'})}}]},
+                        'usage': {'total_tokens': 20}}
+            if cancel == 'explicit':
+                store_ref[0].cancel(child_id[0])
+            return {'message': {'role': 'assistant', 'content': 'LATE-DRAFT-ANSWER'},
+                    'usage': {'total_tokens': 15}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    store_ref = [store]
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+        child = store.submit('r3-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        child_id[0] = child['id']
+        try:
+            worker.run(store.path, child['id'], {'entries': []})
+        except _InterruptSim:
+            pass
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3', recover=True)
+        try:
+            done = reopened.get(child['id'])
+            expected_state = {'explicit': 'cancelled',
+                              'ordinary': 'review_required' if stop == 'none' else 'interrupted'}[cancel]
+            assert done['state'] == expected_state, (done['state'], done.get('error'))
+            assert len([a for a in done['actions'] if a['state'] == 'fulfilled']) == 1
+            usage = done['usage']
+            if stop == 'none':
+                assert usage['tokens'] == 35 and usage['incomplete'] is False, usage
+                assert usage['pending_attempts'] == [], usage
+            else:
+                # R3 table: 'Incomplete or recovered 35'. With writes at
+                # provider return the rows survive the interrupted
+                # refresh; a non-recovered case must instead be visibly
+                # incomplete — never silently cheap.
+                assert usage['tokens'] == 35 or usage['incomplete'] is True, usage
+            if cancel == 'explicit':
+                assert 'LATE-DRAFT-ANSWER' not in json.dumps(done)
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('cancel', ['ordinary', 'explicit'])
+@pytest.mark.parametrize('stop', ['none', 'before_first', 'before_second'])
+def test_dec20r3_interruption_shows_incomplete(tmp_path, monkeypatch, stop, cancel):
+    _dec20r3_case(tmp_path, monkeypatch, stop, cancel)
+
+
+def _dec20r2_fault_case(tmp_path, monkeypatch, faults):
+    # R2 write-fault companion: injected ledger write failures must
+    # reconcile or become visibly incomplete — never a silent cheap total.
+    import time as _time
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    state = {'n': 0, 'failed': 0}
+    _REAL_RECORD = TaskStore.record_usage
+
+    def _faulty_record_usage(self, task_id, attempt, request, **kw):
+        state['n'] += 1
+        if state['n'] <= faults:
+            state['failed'] += 1
+            raise RuntimeError('injected ledger fault')
+        return _REAL_RECORD(self, task_id, attempt, request, **kw)
+    monkeypatch.setattr(TaskStore, 'record_usage', _faulty_record_usage)
+    calls = [0]
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            calls[0] += 1
+            if calls[0] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'session_search',
+                                                                'arguments': json.dumps({'query': 'alpha'})}}]},
+                        'usage': {'total_tokens': 20}}
+            return {'message': {'role': 'assistant', 'content': 'final answer'},
+                    'usage': {'total_tokens': 15}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+        child = store.submit('r2f-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        worker.run(store.path, child['id'], {'entries': []})
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3', recover=True)
+        try:
+            usage = reopened.get(child['id'])['usage']
+            if usage['tokens'] == 35:
+                assert usage['incomplete'] is False, (faults, usage)
+            else:
+                assert usage['incomplete'] is True, (faults, usage)
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+def test_dec20r3_replay_missing_cost_record_twice(tmp_path, monkeypatch):
+    # Item 2: replay of a missing cost record is idempotent and must
+    # not republish the cancelled draft or change the terminal state.
+    import time as _time
+    write_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv('HANNI_SKILLS_DIR', str(tmp_path / 'bundled'))
+    monkeypatch.delenv('HANNI_DASHBOARD_URL', raising=False)
+    monkeypatch.setattr(worker, 'load_soul', lambda: '')
+    monkeypatch.setattr(worker, 'load_model', lambda config_path=None, model_id=None, *, output_settings=True:
+                        {'context_length': 65536, 'id': model_id or 'supervisor'})
+    _REAL_RECORD = TaskStore.record_usage
+
+    def _lose_first(self, task_id, attempt, request, **kw):
+        # Every write for the FIRST completed request fails: meter,
+        # refresh and the bounded retry all together.
+        if attempt == 0 and request == 1:
+            raise RuntimeError('storage unavailable for first request')
+        return _REAL_RECORD(self, task_id, attempt, request, **kw)
+    monkeypatch.setattr(TaskStore, 'record_usage', _lose_first)
+    calls = [0]
+    child_id = [None]
+    store_ref = []
+
+    class Client:
+        max_tokens = 256
+
+        def __init__(self, model_cfg, *args, **kwargs):
+            pass
+
+        def chat(self, messages, tools):
+            calls[0] += 1
+            if calls[0] == 1:
+                return {'message': {'role': 'assistant', 'content': '',
+                                    'tool_calls': [{'id': 'c1', 'type': 'function',
+                                                    'function': {'name': 'session_search',
+                                                                'arguments': json.dumps({'query': 'alpha'})}}]},
+                        'usage': {'total_tokens': 20}}
+            store_ref[0].cancel(child_id[0])
+            return {'message': {'role': 'assistant', 'content': 'LATE-DRAFT-ANSWER'},
+                    'usage': {'total_tokens': 15}}
+    monkeypatch.setattr(worker, 'NativeClient', Client)
+    store = TaskStore(tmp_path / 'tasks.sqlite3')
+    store_ref.append(store)
+    try:
+        route = {**routing.resolve('short_extraction'), 'task_class': 'short_extraction', 'attempt': 1}
+        child = store.submit('r3rp-child', {
+            'origin': 'hanni', 'prompt': 'summarize',
+            'context': {'parent_task_id': 'parent-x', 'allowed_tools': ['session_search'], 'route': route},
+            'windows_tools': []})
+        child_id[0] = child['id']
+        worker.run(store.path, child['id'], {'entries': []})
+        reopened = TaskStore(tmp_path / 'tasks.sqlite3', recover=True)
+        try:
+            done = reopened.get(child['id'])
+            assert done['state'] == 'cancelled', done['state']
+            assert done['usage']['tokens'] == 15 and done['usage']['incomplete'] is True, done['usage']
+            action_id = [a['id'] for a in done['actions'] if a['state'] == 'fulfilled']
+            assert len(action_id) == 1
+            # Replay the missing cost record twice (storage fault has
+            # passed; replay goes through the real method).
+            for _ in range(2):
+                _REAL_RECORD(reopened, child['id'], 0, 1, tokens=20, actions=action_id)
+            totals = reopened.usage_totals(child['id'])
+            assert totals['tokens'] == 35 and totals['requests'] == 2, totals
+            assert totals['actions'] == action_id
+            after = reopened.get(child['id'])
+            assert after['state'] == 'cancelled', after['state']
+            assert 'LATE-DRAFT-ANSWER' not in json.dumps(after)
+            assert 'LATE-DRAFT-ANSWER' not in json.dumps(reopened.checkpoint(child['id']))
+        finally:
+            reopened.close()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize('faults', [0, 1, 2, 3, 4, 5])
+def test_dec20r2_write_faults_reconcile_or_mark_incomplete(tmp_path, monkeypatch, faults):
+    _dec20r2_fault_case(tmp_path, monkeypatch, faults)
+
+
 def _dec20_cancellation_case(tmp_path, monkeypatch, mode):
     import time as _time
     write_config(tmp_path, monkeypatch)

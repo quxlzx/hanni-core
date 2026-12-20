@@ -283,8 +283,31 @@ def run(db_path, task_id, catalog):
             return active_client
         clamp_to_allowance(client)
 
+        ledger_failures = {'n': 0}
+
         def attempt(active_client):
+            attempt_index = len(attempts)
+            # Dec-20 R3 · H51: mark usage pending before dispatch. The
+            # marker is cleared only when the persisted ledger rows
+            # reconcile with every request the run performed, so an
+            # interrupted worker leaves a visible lower bound instead
+            # of a silently cheap total.
+            try:
+                store.mark_usage_pending(task_id, attempt_index)
+            except Exception:
+                ledger_failures['n'] += 1
+
+            def meter_at_return(request, tokens, unknown):
+                # Persist each completed provider cost at the return,
+                # keyed by (task, attempt, logical request). Action
+                # references refresh after the run; cost freezes here.
+                try:
+                    store.record_usage(task_id, attempt_index, request, tokens=tokens, unknown=unknown)
+                except Exception:
+                    ledger_failures['n'] += 1
+
             outcome = run_loop(active_client, system_prompt=system_prompt, user_message=model_input,
+                               on_usage=meter_at_return,
                                task_anchor=task['request']['prompt'],
                                tool_specs=[] if regenerate_only else selected, execute=runtime.call,
                                context_budget_tokens=compression_threshold(model, active_client.max_tokens),
@@ -336,18 +359,40 @@ def run(db_path, task_id, catalog):
         # late writes, but spend and settled-action references must still
         # reconcile for anyone reopening the task. Idempotent per
         # (attempt, logical request); claims and drafts are never stored.
-        usage_ledger_failures = 0
+        usage_ledger_failures = ledger_failures['n']
         settled_actions = [a['id'] for a in actions if a['state'] == 'fulfilled']
+        expected_pairs = set()
         for attempt_index, outcome in enumerate(attempts):
-            for record in (outcome.get('stats') or {}).get('usage_records') or []:
-                try:
-                    store.record_usage(task_id, attempt_index, record['request'],
-                                       tokens=record.get('tokens'), unknown=record.get('unknown'),
-                                       actions=settled_actions)
-                except Exception:
-                    # The ledger is evidence, not a dependency of the run —
-                    # but a skipped write must be visible, never swallowed.
+            stats = outcome.get('stats') or {}
+            usage_ledger_failures += int(stats.get('usage_callback_failures') or 0)
+            for record in stats.get('usage_records') or []:
+                expected_pairs.add((attempt_index, record['request']))
+                # Refresh with settled action references; cost fields
+                # freeze at the meter-time write. One bounded retry
+                # covers transient faults so a partial failure does not
+                # leave a recoverable row missing.
+                wrote = False
+                for try_number in range(2):
+                    try:
+                        store.record_usage(task_id, attempt_index, record['request'],
+                                           tokens=record.get('tokens'), unknown=record.get('unknown'),
+                                           actions=settled_actions)
+                        wrote = True
+                        break
+                    except Exception:
+                        pass
+                if not wrote:
                     usage_ledger_failures += 1
+        # Reconcile: pending markers stand unless every expected
+        # (attempt, request) pair is actually present in the ledger.
+        try:
+            persisted = {(rec['attempt'], rec['request']) for rec in store.usage_records(task_id)}
+            if expected_pairs and expected_pairs <= persisted:
+                store.clear_usage_pending(task_id)
+            elif not expected_pairs:
+                store.clear_usage_pending(task_id)
+        except Exception:
+            usage_ledger_failures += 1
 
         if route:
             # Canonical spend: per-request usage (breakdown or aggregate),

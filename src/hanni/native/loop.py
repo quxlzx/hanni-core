@@ -161,6 +161,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
              on_checkpoint: Callable[[dict], None] | None = None,
              get_updates: Callable[[], list[dict]] | None = None,
              task_anchor: str | None = None,
+             on_usage: Callable[[int, int | None, bool], None] | None = None,
              discovery_names: frozenset = frozenset()) -> dict:
     """Return final claims, interruption state, returned reasoning, and measured stats."""
     started = time.monotonic()
@@ -238,6 +239,19 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             stats['usage_unknown_replies'] += 1
         request_seq[0] += 1
         stats['usage_records'].append({'request': request_seq[0], 'tokens': spent, 'unknown': spent is None})
+        if on_usage is not None:
+            # Dec-20 R3 · H51: persist at the return itself, not only at
+            # run end: a worker interrupted mid-write loses at most the
+            # single record still in flight. The callback must not
+            # break the run, so failures are the caller's problem to
+            # swallow; the pending marker covers what never landed.
+            try:
+                on_usage(request_seq[0], spent, spent is None)
+            except Exception:
+                # Ordinary faults are counted for the worker; a
+                # BaseException (real death, KeyboardInterrupt) must
+                # still end the run — the pending marker covers it.
+                stats['usage_callback_failures'] = stats.get('usage_callback_failures', 0) + 1
         return spent
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
@@ -254,6 +268,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     reasoning = []
     stats = {'model_requests': 0, 'provider_attempts': 0, 'provider_failures': 0,
              'usage_tokens': None, 'usage_unknown_replies': 0, 'usage_records': [],
+             'usage_callback_failures': 0,
              'summary_calls': 0, 'summary_usage_tokens': None, 'summary_usage_unknown_replies': 0,
              'prompt_tokens': None, 'completion_tokens': None,
              'last_prompt_tokens': None, 'last_completion_tokens': None,
