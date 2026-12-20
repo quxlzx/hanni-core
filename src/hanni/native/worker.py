@@ -336,16 +336,18 @@ def run(db_path, task_id, catalog):
         # late writes, but spend and settled-action references must still
         # reconcile for anyone reopening the task. Idempotent per
         # (attempt, logical request); claims and drafts are never stored.
-        try:
-            settled_actions = [a['id'] for a in store.get(task_id)['actions']
-                               if a['state'] in {'fulfilled', 'settled'}]
-            for attempt_index, outcome in enumerate(attempts):
-                for record in (outcome.get('stats') or {}).get('usage_records') or []:
+        usage_ledger_failures = 0
+        settled_actions = [a['id'] for a in actions if a['state'] == 'fulfilled']
+        for attempt_index, outcome in enumerate(attempts):
+            for record in (outcome.get('stats') or {}).get('usage_records') or []:
+                try:
                     store.record_usage(task_id, attempt_index, record['request'],
                                        tokens=record.get('tokens'), unknown=record.get('unknown'),
                                        actions=settled_actions)
-        except Exception:
-            pass  # the ledger is evidence, not a dependency of the run
+                except Exception:
+                    # The ledger is evidence, not a dependency of the run —
+                    # but a skipped write must be visible, never swallowed.
+                    usage_ledger_failures += 1
 
         if route:
             # Canonical spend: per-request usage (breakdown or aggregate),
@@ -392,6 +394,7 @@ def run(db_path, task_id, catalog):
                             'activity': result.get('activity'), 'stop_reason': result.get('stop_reason'),
                             'route_spend_tokens': route_spend if route else None,
                             'route_violation': route_violation if route else None,
+                            'usage_ledger_failures': usage_ledger_failures,
                             'failure': result.get('failure')},
                     error=None if completed else (route_violation or "Required execution evidence is missing or a capability failed."))
     except Exception as exc:

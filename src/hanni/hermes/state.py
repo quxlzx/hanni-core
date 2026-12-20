@@ -126,6 +126,17 @@ class TaskStore:
         # One idempotent record per (task, attempt, logical provider
         # request). Cost fields freeze at the first write: repeating the
         # update may refresh action references but never re-charges.
+        # Ledger writes get bounded retries: they are evidence that must
+        # survive transient store contention on any platform.
+        for retry in range(5):
+            try:
+                return self._record_usage_once(task_id, attempt, request, tokens, unknown, actions)
+            except sqlite3.OperationalError:
+                if retry == 4:
+                    raise
+                time.sleep(0.05 * (retry + 1))
+
+    def _record_usage_once(self, task_id, attempt, request, tokens, unknown, actions):
         key = digest(['usage', task_id, attempt, request])
         payload = {'task': task_id, 'attempt': attempt, 'request': request, 'unknown': bool(unknown),
                    'actions': sorted(set(actions or [])), 'recorded': time.time()}
