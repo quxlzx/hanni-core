@@ -440,3 +440,150 @@ def test_strict_route_rejects_unreported_usage(tmp_path, monkeypatch):
         assert (done.get('result') or {}).get('model_claims') == ''
     finally:
         store.close()
+
+
+@pytest.mark.parametrize('iterations,allowance,expect', [
+    (1, 20, 'no-final'),
+    (1, 35, 'capped-final'),
+    (1, 400, 'free-final'),
+    (4, 20, 'ordinary-exhaustion'),
+    (4, 35, 'ordinary-shrink'),
+])
+def test_final_request_budget(iterations, allowance, expect):
+    # Brief 001 · H51: when tool iterations run out, the forced final
+    # answer may request inference only if the route can still afford it,
+    # capped by the same remaining-balance rule as an ordinary turn.
+    from hanni.native.loop import run_loop
+    caps = []
+
+    class Client:
+        max_tokens = 256
+
+        def chat(self, messages, tools):
+            caps.append(self.max_tokens)
+            if len(caps) == 1:
+                return _budget_reply('', {'total_tokens': 20}, tool_call=True)
+            return {'message': {'role': 'assistant', 'content': 'final answer'},
+                    'usage': {'total_tokens': 15}}
+
+    result = run_loop(Client(), system_prompt='sys', user_message='go',
+                      tool_specs=[spec('lookup')],
+                      execute=lambda name, args, receipt: {'ok': True, 'data': {'value': 'x'}},
+                      max_iterations=iterations, token_budget={'allowance': allowance, 'spent': 0})
+    stats = result['stats']
+    if expect == 'no-final':
+        assert caps == [20], caps
+        assert stats['model_requests'] == 1 and stats['usage_tokens'] == 20
+        assert result['stop_reason'] == 'token_budget'
+        assert 'token allowance was exhausted' in result['claims']
+    elif expect == 'capped-final':
+        assert caps == [35, 15], caps
+        assert stats['usage_tokens'] == 35 and result['claims'] == 'final answer'
+    elif expect == 'free-final':
+        assert caps == [256, 256], caps
+        assert stats['usage_tokens'] == 35 and result['claims'] == 'final answer'
+    elif expect == 'ordinary-exhaustion':
+        assert caps == [20], caps
+        assert result['stop_reason'] == 'token_budget' and stats['usage_tokens'] == 20
+    else:
+        assert caps == [35, 15], caps
+        assert result['claims'] == 'final answer' and stats['usage_tokens'] == 35
+
+
+def test_real_request_bodies_obey_route_budget(tmp_path, monkeypatch):
+    # Brief 001: prove the actual outbound path — production NativeClient,
+    # recording transport, serialized request bodies, no external network.
+    import httpx
+    from hanni.native.provider import NativeClient
+    from hanni.native.loop import run_loop
+
+    scripted = [
+        {'message': {'role': 'assistant', 'content': '',
+                     'tool_calls': [{'id': 'c1', 'type': 'function',
+                                     'function': {'name': 'lookup', 'arguments': '{}'}}]},
+         'usage': {'total_tokens': 20}},
+        {'message': {'role': 'assistant', 'content': 'final answer'}, 'usage': {'total_tokens': 15}},
+    ]
+    bodies = []
+
+    class Recording:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, json=None, headers=None):
+            bodies.append(json)
+            reply = scripted[min(len(bodies), len(scripted)) - 1]
+            return httpx.Response(
+                200, request=httpx.Request('POST', url),
+                json={'choices': [{'message': reply['message'], 'finish_reason': 'stop'}],
+                      'usage': reply['usage']})
+
+        def stream(self, method, url, json=None, headers=None):
+            response = self.post(url, json=json, headers=headers)
+            response.headers['content-type'] = 'application/json'
+
+            class _Stream:
+                def __enter__(self_inner):
+                    return response
+
+                def __exit__(self_inner, *exc):
+                    return False
+            return _Stream()
+
+    monkeypatch.setattr(httpx, 'Client', Recording)
+
+    def fresh_client():
+        return NativeClient({'id': 'fixture', 'endpoint': 'http://127.0.0.1:9/v1',
+                             'source': 'local', 'native_max_tokens': 256})
+
+    executions = []
+    common = dict(system_prompt='sys', user_message='go', tool_specs=[spec('lookup')],
+                  execute=lambda name, args, receipt: (executions.append(name),
+                                                       {'ok': True, 'data': {'v': 1}})[1],
+                  max_iterations=1)
+
+    bodies.clear()
+    outcome = run_loop(fresh_client(), token_budget={'allowance': 20, 'spent': 0}, **common)
+    assert len(bodies) == 1, [b['max_tokens'] for b in bodies]
+    assert bodies[0]['max_tokens'] == 20 and 'tools' in bodies[0]
+    assert executions == ['lookup'] and outcome['stop_reason'] == 'token_budget'
+
+    bodies.clear()
+    executions.clear()
+    outcome = run_loop(fresh_client(), token_budget={'allowance': 35, 'spent': 0}, **common)
+    assert len(bodies) == 2
+    assert bodies[0]['max_tokens'] == 35 and bodies[1]['max_tokens'] <= 15
+    assert 'tools' not in bodies[1]
+    assert executions == ['lookup'] and outcome['claims'] == 'final answer'
+
+    bodies.clear()
+    executions.clear()
+    outcome = run_loop(fresh_client(), token_budget={'allowance': 400, 'spent': 0}, **common)
+    assert len(bodies) == 2 and bodies[1]['max_tokens'] == 256 and outcome['claims'] == 'final answer'
+
+    # Cancel immediately before finalization: no second request, no new
+    # success credit.
+    bodies.clear()
+    executions.clear()
+    state = {'cancel': False}
+    outcome = run_loop(fresh_client(), token_budget={'allowance': 400, 'spent': 0},
+                       cancelled=lambda: state['cancel'],
+                       system_prompt='sys', user_message='go', tool_specs=[spec('lookup')],
+                       execute=lambda name, args, receipt: (state.__setitem__('cancel', True),
+                                                            {'ok': True, 'data': {'v': 1}})[1],
+                       max_iterations=1)
+    assert len(bodies) == 1 and outcome['interrupted']
+    assert 'final answer' not in outcome['claims']
+    assert outcome['stop_reason'] == 'cancelled' and state['cancel']
+
+    # No route budget: ordinary forced-final behavior is preserved.
+    bodies.clear()
+    executions.clear()
+    outcome = run_loop(fresh_client(), **common)
+    assert len(bodies) == 2 and outcome['claims'] == 'final answer'

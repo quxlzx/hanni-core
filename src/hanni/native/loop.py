@@ -165,6 +165,16 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     """Return final claims, interruption state, returned reasoning, and measured stats."""
     started = time.monotonic()
     base_max = getattr(client, 'max_tokens', None)
+
+    def admit_request():
+        """Brief 001 · H51: one remaining-budget admission rule shared by
+        ordinary turns and the forced-final turn. Returns (allowed,
+        remaining); with no route budget configured, behavior is
+        unchanged."""
+        if token_budget is None:
+            return True, None
+        remaining = token_budget['allowance'] - token_budget.get('spent', 0)
+        return remaining >= 1, remaining
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
     messages: list[dict] = [
@@ -386,7 +396,8 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         # R3 · H51: no model request may start once the routed allowance is
         # exhausted; the check belongs to the loop, not only to attempt
         # construction, because one attempt can hold many requests.
-        if token_budget is not None and token_budget.get('spent', 0) >= token_budget['allowance']:
+        admitted, _ = admit_request()
+        if not admitted:
             stop_reason = 'token_budget'
             interrupted = True
             failure = {'error': 'The routed token allowance was exhausted before the next model request.'}
@@ -422,18 +433,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                         f'{context_budget_base}-token budget; protected messages no longer '
                         'fit beside the advertised menu.')
             checkpoint()
-            if token_budget is not None:
-                # The per-request prompt cost is accounted when usage is
-                # reported, so the outstanding remaining balance already
-                # reserves it; the output cap shrinks to that remainder.
-                remaining = token_budget['allowance'] - token_budget.get('spent', 0)
-                if remaining < 1:
-                    stop_reason = 'token_budget'
-                    interrupted = True
-                    failure = {'error': 'The remaining routed allowance cannot cover the next prompt.'}
-                    break
-                if isinstance(base_max, int):
-                    client.max_tokens = min(base_max, max(1, remaining))
+            admitted, remaining = admit_request()
+            if not admitted:
+                stop_reason = 'token_budget'
+                interrupted = True
+                failure = {'error': 'The remaining routed allowance cannot cover the next prompt.'}
+                break
+            if isinstance(base_max, int) and remaining is not None:
+                client.max_tokens = min(base_max, remaining)
             request_started = time.monotonic()
             reply = request_model(schemas or None)
             # The advertised set is frozen for this response: a menu staged
@@ -604,6 +611,14 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             interrupted = True
             stop_reason = 'iteration_limit'
     if not final and stop_reason in (None, 'iteration_limit'):
+        admitted, _ = admit_request()
+        if not admitted:
+            # Brief 001 · H51: a final answer cannot undo inference already
+            # paid for, and an unaffordable request must not be issued at
+            # all — not even the optional summary work that precedes it.
+            interrupted = True
+            stop_reason = 'token_budget'
+    if not final and stop_reason in (None, 'iteration_limit'):
         # Budget exhausted: force one claim-only turn so the human always
         # gets an answer summarizing what was learned or why it stalled.
         messages.append({"role": "user", "content":
@@ -613,6 +628,17 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             check_active()
             if context_budget_base:
                 messages = compact(messages, client, max_tokens=context_budget_base, task_anchor=task_anchor or user_message)
+            admitted, remaining = admit_request()
+            if not admitted:
+                # Re-check immediately before dispatch: nothing between the
+                # two admissions may spend route budget, but retries and
+                # summary work must never be papered over. Zero is never
+                # rounded up to one.
+                interrupted = True
+                stop_reason = 'token_budget'
+                raise InterruptedError
+            if isinstance(base_max, int) and remaining is not None:
+                client.max_tokens = min(base_max, remaining)
             if on_event:
                 on_event(f"native loop: request {stats['model_requests'] + 1}/final")
             request_started = time.monotonic()
