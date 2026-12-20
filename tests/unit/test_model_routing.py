@@ -587,3 +587,223 @@ def test_real_request_bodies_obey_route_budget(tmp_path, monkeypatch):
     executions.clear()
     outcome = run_loop(fresh_client(), **common)
     assert len(bodies) == 2 and outcome['claims'] == 'final answer'
+
+
+class _SummaryFake:
+    """Fake provider whose lookup replies grow context past the compaction
+    budget; counts each request with the cap offered and tags compaction
+    summary inference by its system prompt."""
+
+    lookup_turns = 99
+
+    def __init__(self, reply_usage, summary_usage):
+        from hanni.native.compact import SUMMARY_INSTRUCTION
+        self.max_tokens = 256
+        self.calls = []
+        self.reply_usage = reply_usage
+        self.summary_usage = summary_usage
+        self.instruction = SUMMARY_INSTRUCTION
+
+    def chat(self, messages, tools):
+        if messages and messages[0].get('content') == self.instruction:
+            self.calls.append(('summary', self.max_tokens))
+            return {'message': {'role': 'assistant', 'content': 'Goal: compacted summary of prior work.'},
+                    'usage': dict(self.summary_usage)}
+        self.calls.append(('main', self.max_tokens))
+        if len([c for c in self.calls if c[0] == 'main']) > self.lookup_turns:
+            return {'message': {'role': 'assistant', 'content': 'final answer'}, 'usage': {'total_tokens': 0}}
+        return {'message': {'role': 'assistant', 'content': '',
+                            'tool_calls': [{'id': f'c{len(self.calls)}', 'type': 'function',
+                                            'function': {'name': 'lookup', 'arguments': '{}'}}]},
+                'usage': dict(self.reply_usage)}
+
+
+def _fold(messages, keep=1):
+    tail = [{**m, 'content': str(m.get('content') or '')[:400]} if m.get('role') == 'tool' else m
+            for m in messages[-keep:]]
+    return [messages[0],
+            {'role': 'user', 'content': '[PRIOR CONTEXT — compacted summary]\n' + 'y' * 400},
+            *tail]
+
+
+def _compacts(messages, cli, kwargs):
+    from hanni.native.compact import estimate_tokens
+    return estimate_tokens(messages) > kwargs.get('max_tokens', 24000)
+
+
+def _counting_compact(messages, cli, **kwargs):
+    """Deterministic stand-in for compact(): one metered summary call plus
+    a fold when history is long and over budget — what the R6 fixtures
+    exercise. Mirrors compact()'s catch-to-extractive-fallback."""
+    from hanni.native.compact import SUMMARY_INSTRUCTION
+    if _compacts(messages, cli, kwargs):
+        try:
+            cli.chat([{'role': 'system', 'content': SUMMARY_INSTRUCTION},
+                      {'role': 'user', 'content': 'prior history'}], None)
+        except Exception:
+            pass
+        return _fold(messages)
+    return messages
+
+
+def _summary_case(allowance, *, context=1600, reply_usage=None, summary_usage=None,
+                  lookup_turns=99, max_iterations=5, payload=2000):
+    import hanni.native.loop as loop_module
+    from hanni.native.loop import run_loop
+    client = _SummaryFake(reply_usage or {'total_tokens': 20}, summary_usage or {'total_tokens': 7})
+    client.lookup_turns = lookup_turns
+    original = loop_module.compact
+    loop_module.compact = _counting_compact
+    try:
+        result = run_loop(client, system_prompt='sys', user_message='go',
+                          tool_specs=[spec('lookup')],
+                          execute=lambda name, args, receipt: {'ok': True, 'data': {'payload': 'x' * payload}},
+                          max_iterations=max_iterations, context_budget_tokens=context,
+                          token_budget={'allowance': allowance, 'spent': 0})
+    finally:
+        loop_module.compact = original
+    return client, result
+
+
+@pytest.mark.parametrize('case', ['spare', 'summary-charged', 'summary-capped', 'stop-before-summary'])
+def test_r6_summary_accounting(case):
+    if case == 'spare':
+        client, result = _summary_case(500, context=24000, lookup_turns=5, payload=9000)
+        assert [kind for kind, _ in client.calls] == ['main'] * 6
+        assert result['stats']['usage_tokens'] == 100
+        assert result['claims'] == 'final answer'
+    elif case == 'summary-charged':
+        client, result = _summary_case(500, lookup_turns=5)
+        summaries = [cap for kind, cap in client.calls if kind == 'summary']
+        assert len(summaries) == 1
+        assert result['stats']['usage_tokens'] == 107 and result['stats'].get('summary_usage_tokens') == 7
+        assert result['claims'] == 'final answer'
+    elif case == 'summary-capped':
+        client, result = _summary_case(67)
+        summaries = [cap for kind, cap in client.calls if kind == 'summary']
+        assert summaries and all(cap <= 7 for cap in summaries), client.calls
+        assert result['stats']['usage_tokens'] == 67
+        assert result['stop_reason'] == 'token_budget'
+        kinds = [kind for kind, _ in client.calls]
+        assert kinds == ['main', 'main', 'main', 'summary'], kinds
+    else:
+        client, result = _summary_case(60)
+        assert result['stats']['usage_tokens'] == 60 and result['stop_reason'] == 'token_budget'
+        assert all(kind == 'main' for kind, _ in client.calls), client.calls
+
+
+def _metered_fake_compact():
+    """R6 substitution: a compaction callback that performs exactly one
+    metered summary call, only when history is over budget."""
+    from hanni.native.compact import SUMMARY_INSTRUCTION
+    fired = []
+
+    def fake(messages, cli, **kwargs):
+        if fired or not _compacts(messages, cli, kwargs):
+            return messages
+        fired.append(True)
+        try:
+            cli.chat([{'role': 'system', 'content': SUMMARY_INSTRUCTION},
+                      {'role': 'user', 'content': 'history'}], None)
+        except Exception:
+            pass
+        return _fold(messages, keep=1)
+    return fake
+
+
+def test_r6_final_budget_stop_stays_token_budget():
+    # Brief 002 item 3 / R6 case 5: after a metered final compaction leaves
+    # zero, the stop must stay token_budget and issue no extra request.
+    import hanni.native.loop as loop_module
+    from hanni.native.loop import run_loop
+    budget = {'allowance': 27, 'spent': 0}
+    client = _SummaryFake({'total_tokens': 10}, {'total_tokens': 7})
+    client.lookup_turns = 2
+    original = loop_module.compact
+    loop_module.compact = _metered_fake_compact()
+    try:
+        outcome = run_loop(client, system_prompt='sys', user_message='go',
+                           tool_specs=[spec('lookup')],
+                           execute=lambda name, args, receipt: {'ok': True, 'data': {'payload': 'x' * 40000}},
+                           max_iterations=2, context_budget_tokens=1600, token_budget=budget)
+    finally:
+        loop_module.compact = original
+    assert [kind for kind, _ in client.calls] == ['main', 'main', 'summary'], client.calls
+    assert budget['spent'] == 27 and outcome['stop_reason'] == 'token_budget'
+    assert 'cancelled' not in outcome['claims'].lower()
+    assert 'token allowance' in outcome['claims']
+
+
+def test_r6_zero_cost_compaction_keeps_the_final_answer():
+    # R6 case 6: a zero-cost compaction keeps the final request at the
+    # remaining cap and returns the answer.
+    import hanni.native.loop as loop_module
+    from hanni.native.loop import run_loop
+    budget = {'allowance': 27, 'spent': 0}
+    client = _SummaryFake({'total_tokens': 10}, {'total_tokens': 0})
+    client.lookup_turns = 2
+    original = loop_module.compact
+    loop_module.compact = _metered_fake_compact()
+    try:
+        outcome = run_loop(client, system_prompt='sys', user_message='go',
+                           tool_specs=[spec('lookup')],
+                           execute=lambda name, args, receipt: {'ok': True, 'data': {'payload': 'x' * 40000}},
+                           max_iterations=2, context_budget_tokens=1600, token_budget=budget)
+    finally:
+        loop_module.compact = original
+    kinds = [kind for kind, _ in client.calls]
+    assert kinds == ['main', 'main', 'summary', 'main'], kinds
+    assert client.calls[-1][1] == 7 and outcome['claims'] == 'final answer'
+    assert budget['spent'] == 20
+
+
+def test_r6_unreported_summary_usage_hits_the_unknown_counter():
+    import hanni.native.loop as loop_module
+    from hanni.native.loop import run_loop
+    budget = {'allowance': 500, 'spent': 0}
+    client = _SummaryFake({'total_tokens': 20}, {})
+    client.lookup_turns = 5
+    original = loop_module.compact
+    loop_module.compact = _metered_fake_compact()
+    try:
+        outcome = run_loop(client, system_prompt='sys', user_message='go',
+                           tool_specs=[spec('lookup')],
+                           execute=lambda name, args, receipt: {'ok': True, 'data': {'payload': 'x' * 2000}},
+                           max_iterations=5, context_budget_tokens=1600, token_budget=budget)
+    finally:
+        loop_module.compact = original
+    stats = outcome['stats']
+    assert stats['usage_unknown_replies'] >= 1
+    assert stats.get('summary_usage_unknown_replies', 0) >= 1
+
+
+def test_r6_empty_summary_is_charged_once():
+    # A discarded (empty) summary still costs the tokens it reported.
+    client = _SummaryFake({'total_tokens': 20}, {'total_tokens': 7})
+    client.lookup_turns = 5
+
+    def empty_summary(messages, tools):
+        reply = client.chat_original(messages, tools)
+        if messages and messages[0].get('content') == client.instruction:
+            reply = dict(reply, message={'role': 'assistant', 'content': ''})
+        return reply
+    client.chat_original = client.chat
+    client.chat = empty_summary
+    import hanni.native.loop as loop_module
+    from hanni.native.loop import run_loop
+    original = loop_module.compact
+    loop_module.compact = _counting_compact
+    try:
+        outcome = run_loop(client, system_prompt='sys', user_message='go',
+                           tool_specs=[spec('lookup')],
+                           execute=lambda name, args, receipt: {'ok': True, 'data': {'payload': 'x' * 2000}},
+                           max_iterations=5, context_budget_tokens=1600,
+                           token_budget={'allowance': 500, 'spent': 0})
+    finally:
+        loop_module.compact = original
+    summaries = [cap for kind, cap in client.calls if kind == 'summary']
+    assert len(summaries) == 1
+    assert outcome['stats']['usage_tokens'] == 107 and outcome['stats'].get('summary_usage_tokens') == 7
+
+
+

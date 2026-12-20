@@ -175,6 +175,52 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
             return True, None
         remaining = token_budget['allowance'] - token_budget.get('spent', 0)
         return remaining >= 1, remaining
+
+    class MeteredSummaryClient:
+        """Brief 002 · H51: compaction summary inference shares the route
+        budget. Every completed summary reply is charged exactly once —
+        including discarded or empty summaries — through the same usage
+        rules as an ordinary turn (breakdown first, else aggregate, never
+        both; unreported usage counted as unknown for the strict policy).
+        Summary spend is visible separately from answer usage. When the
+        route cannot pay, the call raises before dispatch, so compact()
+        takes its existing extractive fallback instead of spending."""
+
+        def __init__(self):
+            self.delegate = client
+
+        def status(self, *args, **kwargs):
+            return self.delegate.status(*args, **kwargs)
+
+        def chat(self, messages, tools):
+            admitted, remaining = admit_request()
+            if not admitted:
+                raise ContextOverflow('The route budget cannot pay for a summary; the extractive fallback was used.')
+            previous_cap = getattr(self.delegate, 'max_tokens', None)
+            try:
+                if isinstance(previous_cap, int) and remaining is not None:
+                    self.delegate.max_tokens = min(previous_cap, remaining)
+                reply = self.delegate.chat(messages, tools)
+            finally:
+                if isinstance(previous_cap, int):
+                    self.delegate.max_tokens = previous_cap
+            usage = reply.get('usage') if isinstance(reply, dict) else None
+            spent = usage_spent(usage if isinstance(usage, dict) else {})
+            if spent is not None:
+                stats['usage_tokens'] = (stats['usage_tokens'] or 0) + spent
+                stats['summary_usage_tokens'] = (stats['summary_usage_tokens'] or 0) + spent
+                if token_budget is not None:
+                    token_budget['spent'] = token_budget.get('spent', 0) + spent
+            else:
+                stats['usage_unknown_replies'] += 1
+                stats['summary_usage_unknown_replies'] += 1
+            stats['summary_calls'] += 1
+            return reply
+
+        def chat_stream(self, messages, tools=None, **kwargs):
+            # Compaction must not slip past metering through the streaming
+            # path; compact() only needs chat().
+            raise ContextOverflow('Compaction may not use the unmetered streaming path.')
     schemas = [spec["schema"] for spec in tool_specs]
     context_budget_base = context_budget_tokens
     messages: list[dict] = [
@@ -190,6 +236,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
     reasoning = []
     stats = {'model_requests': 0, 'provider_attempts': 0, 'provider_failures': 0,
              'usage_tokens': None, 'usage_unknown_replies': 0,
+             'summary_calls': 0, 'summary_usage_tokens': None, 'summary_usage_unknown_replies': 0,
              'prompt_tokens': None, 'completion_tokens': None,
              'last_prompt_tokens': None, 'last_completion_tokens': None,
              'model_seconds': 0.0, 'backoff_seconds': 0.0, 'tool_seconds': 0.0,
@@ -419,7 +466,7 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
                     raise ContextOverflow(
                         f'Advertised tool menu costs {schema_cost} estimated tokens and does not '
                         f'fit the {context_budget_base}-token context budget; narrow the menu.')
-                messages = compact(messages, client,
+                messages = compact(messages, MeteredSummaryClient(),
                                    max_tokens=max(256, context_budget_base - schema_cost),
                                    task_anchor=task_anchor or user_message)
                 # Compaction floors at 256 tokens regardless of the remainder;
@@ -627,35 +674,35 @@ def run_loop(client, *, system_prompt: str, user_message: str | list[dict],
         try:
             check_active()
             if context_budget_base:
-                messages = compact(messages, client, max_tokens=context_budget_base, task_anchor=task_anchor or user_message)
+                messages = compact(messages, MeteredSummaryClient(), max_tokens=context_budget_base, task_anchor=task_anchor or user_message)
             admitted, remaining = admit_request()
             if not admitted:
-                # Re-check immediately before dispatch: nothing between the
-                # two admissions may spend route budget, but retries and
-                # summary work must never be papered over. Zero is never
-                # rounded up to one.
+                # Re-check immediately before dispatch: the metered summary
+                # may just have taken the last tokens. Budget exhaustion
+                # stays distinct from cancellation (R6): no dispatch, no
+                # InterruptedError, and zero is never rounded up to one.
                 interrupted = True
                 stop_reason = 'token_budget'
-                raise InterruptedError
-            if isinstance(base_max, int) and remaining is not None:
-                client.max_tokens = min(base_max, remaining)
-            if on_event:
-                on_event(f"native loop: request {stats['model_requests'] + 1}/final")
-            request_started = time.monotonic()
-            reply = request_model(None)
-            # Re-check cancellation and the deadline after the provider
-            # returns and before anything is recorded: a turn that finished
-            # after the task was cancelled must not extend the answer or
-            # overwrite the last valid checkpoint.
-            check_active()
-            validate_completion(reply, allow_tools=False)
-            record(reply, request_started)
-            stats['forced_final_replies'] = stats['forced_final_replies'] + 1
-            m = reply["message"]
-            final = strip_reasoning(m.get("content") or "")
-            messages.append({'role': 'assistant', 'content': final})
-            checkpoint()
-            finish_reason(reply)
+            else:
+                if isinstance(base_max, int) and remaining is not None:
+                    client.max_tokens = min(base_max, remaining)
+                if on_event:
+                    on_event(f"native loop: request {stats['model_requests'] + 1}/final")
+                request_started = time.monotonic()
+                reply = request_model(None)
+                # Re-check cancellation and the deadline after the provider
+                # returns and before anything is recorded: a turn that
+                # finished after the task was cancelled must not extend the
+                # answer or overwrite the last valid checkpoint.
+                check_active()
+                validate_completion(reply, allow_tools=False)
+                record(reply, request_started)
+                stats['forced_final_replies'] = stats['forced_final_replies'] + 1
+                m = reply["message"]
+                final = strip_reasoning(m.get("content") or "")
+                messages.append({'role': 'assistant', 'content': final})
+                checkpoint()
+                finish_reason(reply)
         except Exception as exc:
             if isinstance(exc, (CheckpointStorage, InterruptedError)):
                 # Neither a cancellation nor a rejected save may leave the
