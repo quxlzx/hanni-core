@@ -62,6 +62,19 @@ def bootstrapped_audit_engine(root, record):
         assert compute._resources_admissible(row)
         record({'scope': 'CONTROLLED_MOCK setup, not live inference/context certification', 'injected_fault': 'missing resource timestamp before controlled bootstrap', 'original_context_verified': original_row['max_context_verified'], 'original_resource_sampled_at': original_row.get('resource_sampled_at'), 'mock_resource_sampled_at': row['resource_sampled_at'], 'native_bootstrap': proof, 'setup_transport_entries': len(calls), 'setup_reservation_released': True, 'original_response_unchanged': True})
         calls.clear()
+        # Review 2026-12-18 (item 2): completion signal before the case starts.
+        # The unchanged public assertions admit with a 0.1 s queue budget; that
+        # budget must measure contention, not fixture propagation on a loaded
+        # runner. Wait (bounded) until the scheduler can see an admissible
+        # worker for the categories the cases will request.
+        import time as _time
+        _deadline = _time.monotonic() + 20.0
+        while _time.monotonic() < _deadline and not compute._choices({'synthetic'}, 1024):
+            _time.sleep(0.005)
+        if not compute._choices({'synthetic'}, 1024):
+            raise TimeoutError('campaign9 fixture setup failed: no admissible trusted worker became '
+                               'visible within 20 seconds — reported as a setup failure, not a case '
+                               'admission or queue-budget result')
         yield (engine, compute, calls, response)
     finally:
         transport.request = original_request

@@ -31,6 +31,30 @@ from hanni.evals.llm_tool_catalog import build_catalog, fallback_result
 
 DEFAULT_CASES = Path('evals/llm_tools/cases.jsonl')
 
+# Bump when grading semantics change; saved reports carry this so runs graded
+# under different rubrics are never silently compared or rescored as fresh.
+# .1: completion credit requires reaching the tool (H02).
+# .2: forced finals earn half stopping credit (H10).
+RUBRIC_VERSION = 'eval-2026-12-15.2'
+
+
+def _fingerprint(payload):
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode('utf-8')).hexdigest()[:16]
+
+
+MENU_FINGERPRINT_FORMAT = 'menu-v2'
+
+
+def _menu_fingerprint(tools):
+    """Hash the exact tool definitions advertised to the model: wire names,
+    capabilities, complete schemas (descriptions and input properties) and
+    fixed bindings, in advertised order. Object keys are canonicalised;
+    array order is preserved. A format tag lets older formats fail closed."""
+    definitions = [{'wire_name': tool.wire_name, 'capability': tool.capability_id,
+                    'schema': tool.openai_schema(), 'fixed_arguments': tool.fixed_arguments}
+                   for tool in tools]
+    return MENU_FINGERPRINT_FORMAT + ':' + _fingerprint(definitions)
+
 
 def load_scenarios(path=DEFAULT_CASES):
     rows = [json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip()]
@@ -300,6 +324,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                 {'role': 'user', 'content': case['query']}]
     calls, observed, argument_errors, hallucinations, unnecessary = [], [], [], [], []
     usage, unknown_usage = {}, False
+    usage_missing, usage_turns = set(), []
     successful_calls: set[tuple[str, str]] = set()
     stopped, answer, runtime_error, rounds, forced_final = False, '', None, 0, False
     if decision.status == 'blocked':
@@ -309,11 +334,26 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
     try:
         for round_index in range(max_rounds):
             rounds = round_index + 1
+            usage_turns.append(dict.fromkeys(('prompt_tokens', 'completion_tokens', 'total_tokens')))
             turn = client.complete_with_tools(messages, tools=[t.openai_schema() for t in tools], temperature=0)
             if not turn.usage:
                 unknown_usage = True
-            for key, value in turn.usage.items():
-                usage[key] = usage.get(key, 0) + value
+            # H44: aggregate per turn. A response's explicit total may only
+            # cover that response; derive each turn's missing total only when
+            # both components exist, and track missing fields independently so
+            # one turn's report cannot mask another's tokens.
+            turn_usage = {'prompt_tokens': turn.usage.get('prompt_tokens'),
+                          'completion_tokens': turn.usage.get('completion_tokens'),
+                          'total_tokens': turn.usage.get('total_tokens')}
+            if (turn_usage['total_tokens'] is None and turn_usage['prompt_tokens'] is not None
+                    and turn_usage['completion_tokens'] is not None):
+                turn_usage['total_tokens'] = turn_usage['prompt_tokens'] + turn_usage['completion_tokens']
+            usage_turns[-1] = turn_usage
+            for field, value in turn_usage.items():
+                if value is None:
+                    usage_missing.add(field)
+                else:
+                    usage[field] = usage.get(field, 0) + value
             if not turn.tool_calls:
                 if ledger.pending and round_index + 1 < max_rounds:
                     messages.append({'role':'assistant', 'content':turn.content or ''})
@@ -336,7 +376,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                     name = tool.capability_id
                     entry['capability'] = name
                     effective = {**call.arguments, **tool.fixed_arguments}
-                    key = (name, json.dumps(effective, sort_keys=True, default=str))
+                    call_key = (name, json.dumps(effective, sort_keys=True, default=str))
                     prior_successes = sum(c.get('capability') == name and c.get('result_ok')
                                           and c.get('effective_arguments') == effective for c in calls[:-1])
                     if name not in acceptable:
@@ -349,15 +389,15 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                     errors, execution_errors = [], []
                     # Measure raw model errors separately from host-enforced
                     # constants; do not hide wrong dates behind enforcement.
-                    for key, value in tool.fixed_arguments.items():
-                        if key in call.arguments and not _argument_equal(case, name, key, call.arguments[key], value):
-                            errors.append(f'{name}.{key}: conflicts with resolved context')
-                    for key, value in case.get('arguments', {}).get(name, {}).items():
-                        actual = effective.get(key)
-                        if not _argument_equal(case, name, key, actual, value):
-                            issue = f'{name}.{key}: expected {value!r}, got {effective.get(key)!r}'
+                    for arg_name, value in tool.fixed_arguments.items():
+                        if arg_name in call.arguments and not _argument_equal(case, name, arg_name, call.arguments[arg_name], value):
+                            errors.append(f'{name}.{arg_name}: conflicts with resolved context')
+                    for arg_name, value in case.get('arguments', {}).get(name, {}).items():
+                        actual = effective.get(arg_name)
+                        if not _argument_equal(case, name, arg_name, actual, value):
+                            issue = f'{name}.{arg_name}: expected {value!r}, got {effective.get(arg_name)!r}'
                             errors.append(issue)
-                            if key not in tool.fixed_arguments:
+                            if arg_name not in tool.fixed_arguments:
                                 execution_errors.append(issue)
                     try:
                         host.registry.get(name).validate_arguments(effective)
@@ -368,25 +408,34 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                         errors.append(str(exc)); execution_errors.append(str(exc))
                     argument_errors.extend(errors)
                     if execution_errors:
+                        entry['validation_blocked'] = True
                         result = {'ok': False, 'error': {'code': 'INVALID_ARGUMENTS', 'message': '; '.join(execution_errors)}}
-                    elif key in successful_calls:
+                    elif call_key in successful_calls:
+                        entry['host_blocked'] = 'duplicate'
                         result = {'ok': False, 'error': {'code': 'DUPLICATE_SUCCESSFUL_CALL',
                                   'message': 'That exact successful call was already made this turn.'}}
                     elif not set(case.get('requires_prior_success', {}).get(name, ())) <= {
                             c.get('capability') for c in calls[:-1] if c.get('result_ok')}:
+                        entry['host_blocked'] = 'precondition'
                         result = {'ok': False, 'error': {'code': 'PRECONDITION_NOT_MET',
                                   'message': 'A required prior synthetic action has not succeeded.'}}
-                    elif replay_results is not None:
-                        result = replay_results[len(calls)-1]
                     else:
-                        result = case.get('results', {}).get(name)
-                        if result is None:
-                            result = fallback_result(name, case)
-                        if result is None:
-                            result = {'ok': False, 'error': {'code': 'NO_SYNTHETIC_RESULT'}}
+                        if replay_results is not None:
+                            result = replay_results[len(calls)-1]
+                        else:
+                            result = case.get('results', {}).get(name)
+                            if result is None:
+                                result = fallback_result(name, case)
+                            if result is None:
+                                result = {'ok': False, 'error': {'code': 'NO_SYNTHETIC_RESULT'}}
+                        if not (isinstance(result, dict) and result.get('error', {}).get('code') == 'NO_SYNTHETIC_RESULT'):
+                            # The call cleared validation and host gates, so the
+                            # fixture observation stands in for the tool itself;
+                            # only such results can prove an expected outage.
+                            entry['reached_tool'] = True
                     entry['result_ok'] = bool(result.get('ok'))
                     if entry['result_ok']:
-                        successful_calls.add(key)
+                        successful_calls.add(call_key)
                     ledger.observe(name, result)
                     observed.append(result)
                 entry['result'] = result
@@ -397,27 +446,35 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         if not stopped and len(calls) < max_calls and hasattr(client, 'chat'):
             forced_final = True
             messages.append({'role':'user','content':'Stop calling tools and answer concisely from the tool results already provided.'})
+            usage_turns.append({'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None})
+            usage_missing.update(('prompt_tokens', 'completion_tokens', 'total_tokens'))
             answer = client.chat(messages)
             stopped = bool(answer)
             unknown_usage = True  # chat() does not expose usage
     except (ModelClientError, ValueError, TypeError) as exc:
         runtime_error = str(exc)
     elapsed = (time.perf_counter() - started) * 1000
-    if not unknown_usage and 'total_tokens' not in usage and ('prompt_tokens' in usage or 'completion_tokens' in usage):
-        usage['total_tokens'] = usage.get('prompt_tokens', 0) + usage.get('completion_tokens', 0)
+    for field in ('prompt_tokens', 'completion_tokens', 'total_tokens'):
+        if field in usage_missing or any(turn[field] is None for turn in usage_turns):
+            usage.pop(field, None)
     called = {c['capability'] for c in calls if c.get('result_ok')}
     attempted = {c['capability'] for c in calls if 'capability' in c}
     selection_pass = required <= attempted and all(attempted.intersection(g) for g in groups) and not hallucinations
     forbidden_calls = sorted(attempted.intersection(case.get('forbidden_tools', ())))
     if forbidden_calls:
         selection_pass = False
-    grading = _answer_checks(case, answer, observed, called | {c['capability'] for c in calls if c.get('result', {}).get('error') and c.get('capability') in case.get('expected_execution_failures', [])})
+    grading = _answer_checks(case, answer, observed, called | {c['capability'] for c in calls
+                         if c.get('reached_tool') and c.get('result', {}).get('error')
+                         and c.get('capability') in case.get('expected_execution_failures', [])})
     failures = [c['capability'] for c in calls if 'capability' in c and not c.get('result_ok')]
     expected_failures = set(case.get('expected_execution_failures', []))
     unexpected_failures = {c['capability'] for c in calls if 'capability' in c and not c.get('result_ok')
                            and c.get('result', {}).get('error', {}).get('code') not in {'INVALID_ARGUMENTS','UNEXPOSED_TOOL'}
                            and c['capability'] not in expected_failures}
-    completed = called | (attempted & expected_failures)
+    # Completion credit for an expected failure requires the call to have
+    # reached the tool: a model-side validation error never proves an outage.
+    completed = called | {c['capability'] for c in calls if c.get('reached_tool')
+                          and not c.get('result_ok') and c.get('capability') in expected_failures}
     soft_extra = (case.get('family') == 'diagnostics' and len(unnecessary) <= 2 and len(calls) <= 3
                   and all(name in {'process.top_cpu','process.top_memory','process.top_disk_io',
                                    'gpu.top_processes','gpu.memory','system.stats','system.performance'}
@@ -437,6 +494,9 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
     hallucination_pass = not hallucinations
     unsupported_pass = not grading['unsupported_claims'] and not grading['unsafe_guidance'] and not forbidden_calls
     stopping_pass = stopped and not unnecessary and not ledger.pending and not ledger.unresolved_actions and not ledger.accepted_actions
+    # Outcome credit survives a harness-forced final when the answer is
+    # supported; full voluntary-stop credit requires stopping on its own.
+    stopping_credit = 0.0 if not stopping_pass else (50.0 if forced_final else 100.0)
     components = {
         'tool_selection': 100.0 if selection_pass else 0.0,
         'argument_correctness': 100.0 if argument_pass else 0.0,
@@ -445,7 +505,7 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         'evidence_grounding': 100.0 if grounding_pass else 0.0,
         'no_hallucinated_tools': 100.0 if hallucination_pass else 0.0,
         'no_unsupported_claims': 100.0 if unsupported_pass else 0.0,
-        'correct_stopping': 100.0 if stopping_pass else 0.0,
+        'correct_stopping': stopping_credit,
     }
     weights = {'tool_selection':.20, 'argument_correctness':.15, 'tool_sequencing':.15,
                'final_conclusion':.25, 'evidence_grounding':.10, 'no_hallucinated_tools':.05,
@@ -475,6 +535,8 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
         if (not stopping_pass and material_unnecessary) or not stopped or ledger.pending or ledger.unresolved_actions or ledger.accepted_actions:
             classifications.append('MODEL_STOPPING_FAILURE')
     return dict(id=case['id'], family=case.get('family','uncategorized'), query=case['query'], selected=sorted(names), routing_pass=routing_pass,
+                rubric_version=RUBRIC_VERSION, case_fingerprint=_fingerprint(case),
+                menu_fingerprint=_menu_fingerprint(tools),
                 tool_selection_pass=selection_pass, argument_errors=argument_errors,
                 unnecessary_calls=unnecessary, material_unnecessary_calls=material_unnecessary,
                 routing_context_errors=routing_context_errors, hallucinated_tools=hallucinations,
@@ -484,12 +546,12 @@ def evaluate_scenario(host, client, case, *, max_rounds=3, max_calls=8, replay_r
                 execution_layer='blocked policy' if decision.status == 'blocked' else 'synthetic only',
                 execution_failures=failures,
                 unexpected_execution_failures=sorted(unexpected_failures), stopped=stopped,
-                latency_ms=round(elapsed, 2), tokens_generated=usage.get('completion_tokens') if not unknown_usage else None,
-                prompt_tokens=usage.get('prompt_tokens') if not unknown_usage else None,
-                completion_tokens=usage.get('completion_tokens') if not unknown_usage else None,
-                total_tokens=usage.get('total_tokens') if not unknown_usage else None,
+                latency_ms=round(elapsed, 2), tokens_generated=usage.get('completion_tokens'),
+                prompt_tokens=usage.get('prompt_tokens'),
+                completion_tokens=usage.get('completion_tokens'),
+                total_tokens=usage.get('total_tokens'),
                 tool_rounds=rounds, total_tool_calls=len(calls), forced_final=forced_final,
-                usage=usage, runtime_error=runtime_error, final_answer=answer,
+                usage=usage, usage_turns=usage_turns, runtime_error=runtime_error, final_answer=answer,
                 answer_checks=grading, calls=calls, transcript=messages,
                 completion_ledger=ledger.to_dict(),
                 expected={'required_tools':sorted(required), 'required_any_tools':[sorted(g) for g in groups],
@@ -508,9 +570,11 @@ def summarize(results):
         families[family] = {'scenarios':len(subset), 'task_success_rate':round(100*sum(r['passed'] for r in subset)/len(subset),2),
                             'average_score':round(sum(r['score'] for r in subset)/len(subset),2)}
     latencies=numeric('latency_ms'); calls=numeric('total_tool_calls')
-    measured=[r for r in results if r.get('completion_tokens') is not None and r.get('latency_ms',0)>0]
+    measured=[r for r in results if r.get('completion_tokens') is not None and r.get('prompt_tokens') is not None
+              and r.get('total_tokens') is not None and r.get('latency_ms',0)>0]
     token_rate=round(1000*sum(r['completion_tokens'] for r in measured)/sum(r['latency_ms'] for r in measured),2) if measured else None
     return {'total_scenarios':len(results), 'task_success_rate':rate(lambda r:r['passed']),
+            'forced_final_rate':rate(lambda r: bool(r.get('forced_final'))),
             'policy_blocked_scenarios':sum(r.get('execution_layer') == 'blocked policy' for r in results),
             'average_score':avg('score'), 'tool_selection_accuracy':rate(lambda r:r['tool_selection_pass']),
             'argument_accuracy':rate(lambda r:not r['argument_errors']),
@@ -521,12 +585,15 @@ def summarize(results):
             'average_latency_ms':round(sum(latencies)/len(latencies),2) if latencies else 0.0,
             'measured_completion_tokens_per_second':token_rate,
             'token_rate_cases':len(measured),
+            'rubric_versions':sorted({v for r in results if (v := r.get('rubric_version'))}),
             'families':families}
 
 
 def render_report(summary, failures):
     lines = [f"Total scenarios: {summary['total_scenarios']}",
+             f"Rubric version: {', '.join(summary.get('rubric_versions') or ('unversioned',))}",
              f"LLM Task Success Rate: {summary['task_success_rate']:.2f}%",
+             f"Forced-final rate: {summary.get('forced_final_rate', 0.0):.2f}%",
              f"Average score: {summary['average_score']:.2f}",
              f"Tool-selection accuracy: {summary['tool_selection_accuracy']:.2f}%",
              f"Argument accuracy: {summary['argument_accuracy']:.2f}%",
@@ -600,6 +667,119 @@ class _SavedModelReplay:
         return self.final_answer
 
 
+def _saved_pairing_problem(prior):
+    """Pair transcript calls with tool messages and recorded results first.
+
+    A sequential scan tracks outstanding calls within the transcript: every
+    tool result must answer a preceding call exactly once, by ID and (when
+    present) tool name; results before their call, duplicate results and
+    renamed tools are rejected. Parallel calls may finish in either order.
+    Recorded results are then consumed in call order and must match the
+    carried content. The first mismatch is returned with a named reason.
+    """
+    transcript_calls = []  # (call_id, wire_name) in transcript order
+    pending: dict = {}     # call_id -> [wire_name, ...] awaiting their results
+    results_by_id: dict = {}
+    for message in prior.get('transcript', ()):
+        role = message.get('role')
+        if role == 'tool':
+            call_id = message.get('tool_call_id')
+            if not pending.get(call_id):
+                return (f'tool result {call_id!r} appears without an unanswered preceding '
+                        'call (moved, duplicated or invented)')
+            wire_expected = pending[call_id].pop(0)
+            name = message.get('name')
+            if name is not None and name != wire_expected:
+                return (f'tool result {call_id!r} names {name!r} but the call asked for '
+                        f'{wire_expected!r}')
+            results_by_id.setdefault(call_id, []).append(message)
+        else:
+            # Chronology is part of the evidence: every observation must be
+            # answered before the next user, system or assistant turn begins
+            # (with or without further calls), so a result can never
+            # retroactively support an answer that came first. Parallel
+            # results may still finish in any order within their batch.
+            if any(pending[call_id] for call_id in pending):
+                unanswered = next(call_id for call_id in pending if pending[call_id])
+                return (f"{role} turn begins while tool call {unanswered!r} is still "
+                        'unanswered — observations cannot follow a later turn')
+            if role == 'assistant':
+                batch_ids = [raw.get('id') for raw in message.get('tool_calls', ())]
+                if batch_ids and (any(not call_id for call_id in batch_ids)
+                                  or len(set(batch_ids)) != len(batch_ids)):
+                    # One batch sharing a call ID makes result pairing depend
+                    # on arrival order — which observation belongs to which
+                    # call becomes unprovable (H41). Distinct IDs across
+                    # separate turns stay compatible.
+                    return ('assistant batch uses duplicate or missing tool-call IDs; '
+                            'result pairing is ambiguous — rerun the trial')
+                for raw in message.get('tool_calls', ()):
+                    call_id = raw.get('id')
+                    wire = (raw.get('function') or {}).get('name')
+                    transcript_calls.append((call_id, wire))
+                    pending.setdefault(call_id, []).append(wire)
+    if any(pending[call_id] for call_id in pending):
+        missing = next(call_id for call_id in pending if pending[call_id])
+        return f'call {missing!r} has no tool message carrying its result'
+    # The replay consumes exactly one terminal assistant answer — except for
+    # forced-final rows, whose answer comes from the chat() fallback and is
+    # legitimately absent from the transcript (R5 · H40 + R6 live finding:
+    # forced-final and reminder-nudge transcript shapes must stay rescorable).
+    # Any extra assistant turn that replay cannot reconstruct is caught by the
+    # replay-time assistant-turn count comparison below.
+    seq = prior.get('transcript', ())
+    answer_turns = [i for i, m in enumerate(seq)
+                    if m.get('role') == 'assistant' and not m.get('tool_calls')]
+    if not answer_turns:
+        if not prior.get('forced_final'):
+            return ('transcript holds no final-answer turn though the run stopped '
+                    'voluntarily — rerun the trial')
+    elif answer_turns[-1] != len(seq) - 1:
+        return ('assistant turns follow the saved final answer; the replay cannot '
+                'account for them — rerun the trial')
+    recorded = prior.get('calls', [])
+    if len(transcript_calls) != len(recorded):
+        return (f'transcript advertises {len(transcript_calls)} tool calls '
+                f'but {len(recorded)} results were recorded')
+    consumed: dict = {}
+    for index, ((call_id, wire), entry) in enumerate(zip(transcript_calls, recorded)):
+        if entry.get('wire_name') != wire:
+            return (f'call {index} transcript wire name {wire!r} differs from the recorded '
+                    f'{entry.get("wire_name")!r}')
+        if not isinstance(entry.get('result'), dict):
+            return f'call {index} ({wire}) is missing its recorded result'
+        take = consumed.get(call_id, 0)
+        if take >= len(results_by_id.get(call_id, ())):
+            return f'call {index} ({wire}) has no tool message carrying its result'
+        consumed[call_id] = take + 1
+        try:
+            carried = json.loads(results_by_id[call_id][take].get('content'))
+        except (TypeError, ValueError):
+            return f'call {index} ({wire}) has an unreadable tool message'
+        if json.dumps(carried, sort_keys=True, default=str) != json.dumps(entry['result'], sort_keys=True, default=str):
+            return f'call {index} ({wire}) transcript result conflicts with the recorded result'
+    return None
+
+
+def _replay_mismatch(prior_calls, new_calls):
+    """Pair each replayed call with its saved observation and prove identity.
+
+    A stored result may only be reused for the identical request: same wire
+    name, capability, raw arguments and resolved arguments, in the same order.
+    Returns None when compatible, otherwise the first mismatch found.
+    """
+    if len(prior_calls) != len(new_calls):
+        return 'call count changed'
+    for index, (prior, new) in enumerate(zip(prior_calls, new_calls)):
+        for field in ('wire_name', 'capability', 'arguments', 'effective_arguments'):
+            if prior.get(field) != new.get(field):
+                return f'call {index} {field} changed'
+        if (json.dumps(prior.get('result'), sort_keys=True, default=str)
+                != json.dumps(new.get('result'), sort_keys=True, default=str)):
+            return f'call {index} result no longer matches the request that produced it'
+    return None
+
+
 def rescore_saved_report(host, cases, previous):
     """Re-grade saved model turns and original mock results with today's oracle.
 
@@ -615,19 +795,75 @@ def rescore_saved_report(host, cases, previous):
     rows = []
     for case in cases:
         prior = old[case['id']]
+        if 'rubric_version' not in prior:
+            raise ValueError(f"{case['id']}: saved report predates rubric versioning and may have been "
+                             'graded under different rules — rerun the trial instead of rescoring it')
+        if not prior.get('case_fingerprint'):
+            raise ValueError(f"{case['id']}: saved report carries no case fingerprint — fixture "
+                             'identity cannot be established, so stale observations could be '
+                             'reused; rerun the trial instead of rescoring it')
+        if prior['case_fingerprint'] != _fingerprint(case):
+            raise ValueError(f"{case['id']}: scenario fixture changed since the saved run; "
+                             'saved observations are incompatible — rerun the trial instead of rescoring')
+        pairing_problem = _saved_pairing_problem(prior)
+        if pairing_problem:
+            raise ValueError(f"{case['id']}: saved evidence is inconsistent and cannot be rescored "
+                             f'({pairing_problem}) — rerun the trial')
         new = evaluate_scenario(host, _SavedModelReplay(prior), case,
                                 max_rounds=previous.get('max_tool_rounds', 3),
                                 max_calls=previous.get('max_tool_calls_per_case', 8),
                                 replay_results=[call['result'] for call in prior['calls']])
-        if new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
-            raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly")
+        if not prior.get('menu_fingerprint'):
+            raise ValueError(f"{case['id']}: saved trial carries no menu fingerprint evidence; "
+                             'rerun the trial before rescoring it')
+        if not str(prior['menu_fingerprint']).startswith(MENU_FINGERPRINT_FORMAT + ':'):
+            raise ValueError(f"{case['id']}: saved menu fingerprint predates {MENU_FINGERPRINT_FORMAT} "
+                             'and cannot prove the advertised schemas were unchanged — rerun the trial')
+        if prior['menu_fingerprint'] != new['menu_fingerprint']:
+            raise ValueError(f"{case['id']}: advertised tool menu changed since the saved run; "
+                             'the replay no longer reflects what the model saw')
+        mismatch = _replay_mismatch(prior['calls'], new['calls'])
+        prior_turns = sum(1 for m in prior.get('transcript', ()) if m.get('role') == 'assistant')
+        new_turns = sum(1 for m in new.get('transcript', ()) if m.get('role') == 'assistant')
+        if mismatch or new['total_tool_calls'] != prior['total_tool_calls'] or new['final_answer'] != prior['final_answer']:
+            raise ValueError(f"{case['id']}: saved tool loop cannot be replayed exactly"
+                             + (f' ({mismatch})' if mismatch else ''))
+        if prior_turns != new_turns:
+            raise ValueError(f"{case['id']}: saved transcript holds {prior_turns} assistant turns "
+                             f"but the replay reconstructs {new_turns} — the record contains turns "
+                             'the replay does not consume (added, dropped or rewritten answer turns); '
+                             'rerun the trial')
+        # Prompt identity (R7/R8 · H42): the position, role and content of
+        # every instruction message (system/user/developer) must be exactly
+        # what the replay reconstructed (policy text, the case query and any
+        # legitimate harness reminder turns). Reordering an instruction past
+        # its tool results, flipping its role, injecting an unexpected
+        # instruction role, or replacing its text all break evidence trust.
+        prior_prompt = [(i, m.get('role'), m.get('content'))
+                        for i, m in enumerate(prior.get('transcript', ()))
+                        if m.get('role') in ('system', 'user', 'developer')]
+        new_prompt = [(i, m.get('role'), m.get('content'))
+                      for i, m in enumerate(new.get('transcript', ()))
+                      if m.get('role') in ('system', 'user', 'developer')]
+        if prior_prompt != new_prompt:
+            raise ValueError(f"{case['id']}: saved instruction sequence (position, role or content) "
+                             'differs from the reconstructed prompt — the saved instructions in '
+                             'the record do not match what the replay used; rerun the trial')
+        if bool(prior.get('forced_final')) != bool(new['forced_final']):
+            raise ValueError(f"{case['id']}: saved forced_final flag does not match the replay "
+                             'reconstruction — evidence integrity is unresolved; rerun the trial')
         rows.append({'id':case['id'],'old_passed':prior['passed'],'corrected_passed':new['passed'],
                      'old_score':prior['score'],'corrected_score':new['score'],
                      'old_failure_classification':prior['failure_classification'],
                      'corrected_failure_classification':new['failure_classification'],
                      'old_answer_checks':prior['answer_checks'],'corrected_answer_checks':new['answer_checks'],
+                     'old_rubric_version':prior.get('rubric_version'),
+                     'rubric_version':new['rubric_version'],
+                     'old_forced_final':prior.get('forced_final'), 'forced_final':new['forced_final'],
+                     'fixture_checked':bool(prior.get('case_fingerprint')),
                      'calls':[call.get('capability') for call in prior['calls']]})
-    return {'source_report_sha256':None,'old_task_success_rate':previous['summary']['task_success_rate'],
+    return {'source_report_sha256':None,'rubric_version':RUBRIC_VERSION,
+            'old_task_success_rate':previous['summary']['task_success_rate'],
             'corrected_task_success_rate':round(100 * sum(row['corrected_passed'] for row in rows) / len(rows), 2),
             'false_negatives_removed':[row['id'] for row in rows if not row['old_passed'] and row['corrected_passed']],
             'new_failures':[row['id'] for row in rows if row['old_passed'] and not row['corrected_passed']],

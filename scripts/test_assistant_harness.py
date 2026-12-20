@@ -58,8 +58,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    # Evidence is isolated per attempt. A failed or interrupted launch must
+    # never inherit a previous run's JUnit results, coverage data or logs;
+    # the published summary only describes files produced by this attempt,
+    # and earlier attempts stay on disk separately.
+    attempt_base = time.strftime('attempt-%Y%m%d-%H%M%S')
+    attempt = output / attempt_base
+    bump = 1
+    while attempt.exists():
+        bump += 1
+        attempt = output / f'{attempt_base}-{bump}'
+    attempt.mkdir(parents=True)
+    (output / 'latest-attempt.txt').write_text(attempt.name + '\n', encoding='utf-8')
     env = dict(os.environ)
-    env['PYTEST_HANNI_GUARD_ROOT'] = str(output / 'guard')
+    env['PYTEST_HANNI_GUARD_ROOT'] = str(attempt / 'guard')
     env['PYTEST_HANNI_REPO'] = str(ROOT)
     env['PYTHONPATH'] = os.pathsep.join([str(ROOT / 'tests/support'), str(ROOT / 'src'), str(ROOT)])
     env['PYTHONHASHSEED'] = '0'
@@ -68,10 +80,10 @@ def main(argv=None):
     def record(name, command):
         item = {'name': name, 'argv': [str(value) for value in command], 'cwd': str(ROOT), 'exit_code': None}
         records.append(item)
-        (output / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
+        (attempt / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
         print('RUN', name, flush=True)
         start = time.monotonic()
-        with (output / (name + '.log')).open('w', encoding='utf-8') as log:
+        with (attempt / (name + '.log')).open('w', encoding='utf-8') as log:
             try:
                 result = subprocess.run(item['argv'], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
                 item['exit_code'] = result.returncode
@@ -79,19 +91,19 @@ def main(argv=None):
                 log.write(type(exc).__name__ + ': ' + str(exc))
                 item['exit_code'] = 127
         item['seconds'] = round(time.monotonic() - start, 3)
-        (output / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
+        (attempt / 'commands.json').write_text(json.dumps(records, indent=2) + '\n')
         print('DONE', name, item['exit_code'], flush=True)
         return item['exit_code']
 
     extra = args.pytest_args[1:] if args.pytest_args[:1] == ['--'] else args.pytest_args
     pytest_args = ['-m', 'pytest', *LAYERS[args.layer], '-o', 'addopts=', '-o', 'junit_family=legacy', '-q', '--tb=short',
-                   '--junitxml=' + str(output / 'pytest.xml'), *extra]
+                   '--junitxml=' + str(attempt / 'pytest.xml'), *extra]
     if args.coverage and importlib.util.find_spec('coverage'):
         record('pytest', [sys.executable, '-m', 'coverage', 'run', '--branch', '--source=src/hanni',
-                         '--data-file=' + str(output / '.coverage'), *pytest_args])
-        record('coverage-json', [sys.executable, '-m', 'coverage', 'json', '--data-file=' + str(output / '.coverage'),
-                                 '-o', str(output / 'coverage.json')])
-        record('coverage-report', [sys.executable, '-m', 'coverage', 'report', '--data-file=' + str(output / '.coverage')])
+                         '--data-file=' + str(attempt / '.coverage'), *pytest_args])
+        record('coverage-json', [sys.executable, '-m', 'coverage', 'json', '--data-file=' + str(attempt / '.coverage'),
+                                 '-o', str(attempt / 'coverage.json')])
+        record('coverage-report', [sys.executable, '-m', 'coverage', 'report', '--data-file=' + str(attempt / '.coverage')])
     else:
         if args.coverage:
             print('Coverage unavailable: install the project dev dependencies. Tests still run.', flush=True)
@@ -106,16 +118,22 @@ def main(argv=None):
             record('frontend-build', [npm, 'run', 'build', '--prefix', 'frontend'])
         else:
             records.append({'name': 'frontend-checks', 'exit_code': 127, 'blocker': 'Node/npm unavailable'})
-        record('package-build', [sys.executable, '-m', 'build', '--wheel', '--no-isolation', '--outdir', output / 'dist'])
-        record('distribution-check', [sys.executable, 'scripts/check_distribution.py', output / 'dist'])
-    summary = {'layer': args.layer, 'commands': records, 'tests': junit_summary(output / 'pytest.xml'),
-               'coverage_requested': args.coverage, 'coverage_measured': (output / 'coverage.json').exists(),
+        record('package-build', [sys.executable, '-m', 'build', '--wheel', '--no-isolation', '--outdir', attempt / 'dist'])
+        record('distribution-check', [sys.executable, 'scripts/check_distribution.py', attempt / 'dist'])
+    published = [name for name in ('pytest.xml', 'coverage.json') if (attempt / name).exists()]
+    summary = {'layer': args.layer, 'attempt': attempt.name, 'commands': records,
+               'tests': junit_summary(attempt / 'pytest.xml'),
+               'artifacts': published,
+               'coverage_requested': args.coverage, 'coverage_measured': (attempt / 'coverage.json').exists(),
                'coverage_scope': 'Main pytest process and its Python threads; subprocess statements are not instrumented. No source omissions.',
                'performance_disclosure': 'Durations describe test runs, not real model latency or throughput benchmarks.',
                'boundary_disclosure': 'Controlled local fixtures only. Python network/storage/device guards are test infrastructure, not an OS sandbox for native binaries.'}
+    (attempt / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    # Top-level copy always describes the newest attempt; older attempts
+    # remain intact inside their own attempt directories.
     (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     print(json.dumps({'results': summary['tests']['counts'] if summary['tests'] else None,
-                      'checks': {r['name']: r['exit_code'] for r in records}, 'evidence': str(output)}, indent=2))
+                      'checks': {r['name']: r['exit_code'] for r in records}, 'evidence': str(attempt)}, indent=2))
     return 1 if any(row['exit_code'] != 0 for row in records) else 0
 
 

@@ -45,6 +45,7 @@ def agent_tool_specs():
              {key: {'type': 'string', 'maxLength': 3000} for key in ['goal', 'constraints', 'completed', 'blockers', 'next_steps']}),
         spec('delegate_task', 'Start a background subagent with separate messages and terminal working directory. Pass only relevant context and a subset of currently scoped tool names. Returns job ID; use agent_job to retrieve its final summary. Subagents cannot delegate again.',
              {'task': {'type': 'string', 'minLength': 1, 'maxLength': 4000}, 'context': {'type': 'string', 'maxLength': 6000},
+              'task_class': {'type': 'string', 'maxLength': 48, 'description': 'optional workload class resolved by owner routing configuration'},
               'tools': {'type': 'array', 'maxItems': 24, 'uniqueItems': True, 'items': short}}, ['task', 'tools']),
         spec('agent_job', 'Inspect or cancel a child owned by this task. Finished children return final summaries and receipt IDs, not their full transcript.',
              {'id': short, 'action': {'enum': ['status', 'result', 'cancel']}}, ['id']),
@@ -164,6 +165,16 @@ class AgentTools:
                 raise ValueError('Child tools must be a subset of the parent registry.')
             context = {'parent_task_id': self.task['id'], 'allowed_tools': args['tools'],
                        'delegated_context': args.get('context', '')}
+            task_class = args.get('task_class')
+            if task_class is not None:
+                # Model may request a class; host/model/limits resolve only
+                # from owner-controlled configuration (routing.py). An
+                # endpoint in the prompt is schema-rejected outright.
+                from .routing import resolve as resolve_route
+                route = resolve_route(task_class)
+                if route is None:
+                    raise ValueError(f'Task class {task_class!r} is not in the owner routing configuration.')
+                context['route'] = {'task_class': task_class, **route, 'attempt': 1}
             # Copy the parent's authorization policy, never add privileges.
             if 'local_runtime' in self.task['request']['context']:
                 context['local_runtime'] = deepcopy(self.task['request']['context']['local_runtime'])

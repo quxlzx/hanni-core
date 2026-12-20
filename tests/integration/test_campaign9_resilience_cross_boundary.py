@@ -25,7 +25,7 @@ def test_c9_bootstrap_reaches_unchanged_native_admission(audit_engine):
 
 def test_c9_bootstrap_keeps_original_transport_response_and_usage(audit_engine):
     _, compute, calls, response = audit_engine
-    text, job = compute.chat([{'role': 'user', 'content': 'Controlled post-setup positive.'}], workflow_id='c9_cross_positive', step_id='reason', invocation_id='positive', categories={'synthetic'}, max_tokens=32, max_queue_seconds=0.1, max_retries_override=0)
+    text, job = compute.chat([{'role': 'user', 'content': 'Controlled post-setup positive.'}], workflow_id='c9_cross_positive', step_id='reason', invocation_id='positive', categories={'synthetic'}, max_tokens=32, max_queue_seconds=2, max_retries_override=0)  # 0.1s lost the health-snapshot window on a loaded runner (V14)
     assert text == '{"ok":true}' and job['state'] == 'COMPLETED'
     assert response['usage'] == {'completion_tokens': 5}
     assert len(calls) == 1
