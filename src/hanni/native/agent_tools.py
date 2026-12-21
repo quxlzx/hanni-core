@@ -55,7 +55,19 @@ def agent_tool_specs():
     staged['name'] = staged['schema']['function']['name'] = 'skill_propose'
     staged['schema']['function']['description'] = ('Stage a reusable procedure learned from actual tool results, error recovery or owner corrections. '
         'Include working commands, tool names, pitfalls and verification. Read existing skills and patch rather than duplicate. '
+        'Evidence names action receipt IDs fulfilled by this task and replay test cases (request plus expected selection); '
+        'the runtime binds them to real receipts, and the owner can only accept trigger edits after a passing replay. '
         'Returns a reviewable diff; does not activate instructions or grant action permissions. Owner reviews it in Skills.')
+    staged['schema']['function']['parameters']['properties']['evidence'] = {
+        'type': 'object', 'additionalProperties': False,
+        'properties': {
+            'actions': {'type': 'array', 'maxItems': 20, 'uniqueItems': True, 'items': {'type': 'string', 'maxLength': 80},
+                        'description': 'receipt IDs fulfilled by this task that prove the procedure'},
+            'fixtures': {'type': 'array', 'maxItems': 12, 'items': {
+                'type': 'object', 'additionalProperties': False,
+                'properties': {'request': {'type': 'string', 'minLength': 1, 'maxLength': 300},
+                               'expect': {'enum': ['hit', 'miss']}}, 'required': ['request', 'expect']},
+                'description': 'routing replay cases; a failed example may be a test case, never a verified success'}}}
     tools.append(staged)
     return tools
 
@@ -115,9 +127,27 @@ class AgentTools:
                 raise ValueError('Tool access changed during download; no skill was installed. Retry under the current policy.')
             return self.skills.install_package(payload, files, provenance)
         if name == 'skill_propose':
-            proposal = self.skills.stage(args, source='task:' + self.task['id'])
+            args = dict(args)
+            evidence = args.pop('evidence', None) or {}
+            # HANNI-04: evidence is bound from the trusted task store. A model
+            # assertion that a tool succeeded proves nothing; foreign-task or
+            # unresolved receipts are refused at staging time.
+            task = self.store.get(self.task['id'])
+            fulfilled = {a['id'] for a in task['actions'] if a['state'] == 'fulfilled'}
+            refs = evidence.get('actions') or []
+            if any(not isinstance(r, str) or r not in fulfilled for r in refs):
+                return {'ok': False, 'message': 'Evidence actions must be fulfilled action receipts of this task.'}
+            fixtures = evidence.get('fixtures') or []
+            if not isinstance(fixtures, list) or any(
+                    not isinstance(c, dict) or not isinstance(c.get('request'), str) or c.get('expect') not in {'hit', 'miss'}
+                    for c in fixtures):
+                return {'ok': False, 'message': 'Fixtures are bounded request/expect pairs.'}
+            bound = {'task': self.task['id'], 'actions': list(refs),
+                     'request_excerpt': (task['request'].get('prompt') or '')[:300], 'fixtures': fixtures}
+            proposal = self.skills.stage(args, source='task:' + self.task['id'], evidence=bound)
             return {'ok': True, 'data': {'proposal_id': proposal['id'], 'status': proposal['status']},
-                    'message': 'Skill diff staged for owner review in Skills. No instructions or model weights changed.'}
+                    'message': 'Skill diff staged with bound evidence for owner review in Skills. '
+                               'Run checks in Skills to earn replay-based eligibility; nothing activated.'}
         if name == 'skill_save':
             return self.skills.save(**args, source='task:' + self.task['id'])
         if name == 'working_state':

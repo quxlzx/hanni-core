@@ -127,6 +127,9 @@ def render_skills(skills, *, char_budget=6000):
     return '\n\n'.join(out)
 
 
+MATCHER_VERSION = 'skills-match-v1'  # bump when selection semantics change
+
+
 def match_skills(skills: list[dict], text: str, *, max_skills: int = 3, char_budget: int = 6000) -> str:
     lowered = text.lower()
     def matches(trigger):

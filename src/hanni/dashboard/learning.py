@@ -22,8 +22,11 @@ class LearningControls:
         try:
             memories = [r.to_dict() for r in self.features.memory_store().suggestions(limit=100) if r.source == 'learning_review']
         except RuntimeError: memories = []
+        proposals = self.engine.skills.proposals()
+        for entry in proposals:
+            entry['checks'] = self.engine.skills.check_state(entry['id'])
         return {'available': True, 'skills': skills, 'settings': self.engine.settings(),
-                'proposals': self.engine.skills.proposals(), 'memories': memories, 'runs': self.engine.runs(), 'reason': None}
+                'proposals': proposals, 'memories': memories, 'runs': self.engine.runs(), 'reason': None}
 
     def journey(self):
         if not self.engine: return {'items': [], 'message': 'Learning is unavailable.'}
@@ -48,7 +51,8 @@ class LearningControls:
         if set(body) != {'id', 'operation', 'data'} or not isinstance(body['operation'], str) or not isinstance(body['data'], dict):
             raise ValueError('Expected request ID, learning operation and data.')
         key = request_id(body['id'])
-        allowed = {'refine', 'curator', 'configure', 'skill.stage', 'skill.revise', 'skill.review', 'skill.lifecycle', 'memory.review', 'batch', 'batch.cancel', 'cancel'}
+        allowed = {'refine', 'curator', 'configure', 'skill.stage', 'skill.revise', 'skill.review', 'skill.replay',
+                   'skill.rollback', 'skill.lifecycle', 'memory.review', 'batch', 'batch.cancel', 'cancel'}
         if body['operation'] not in allowed: raise ValueError('Choose a supported learning action.')
         if body['operation'] == 'cancel':
             if set(body['data']) != {'review_id'}: raise ValueError('Choose an exact review ID.')
@@ -79,6 +83,16 @@ class LearningControls:
         if operation == 'skill.review':
             if set(data) != {'proposal_id', 'revision', 'action'}: raise ValueError('Inspect the exact skill diff before reviewing.')
             return engine.skills.review(data['proposal_id'], data['revision'], data['action'], protected=engine.protected_skills())
+        if operation == 'skill.replay':
+            if set(data) != {'proposal_id'}: raise ValueError('Choose the exact proposal to check.')
+            from hanni.native.skill_replay import replay_proposal
+            result = replay_proposal(engine.skills, data['proposal_id'])
+            result['message'] = 'Routing checks recorded: ' + str(result.get('verdict', 'unverified')) + '.'
+            return result
+        if operation == 'skill.rollback':
+            if set(data) != {'name', 'revision', 'target_revision'}: raise ValueError('Inspect the skill and the revision to restore.')
+            return engine.skills.rollback(data['name'], data['revision'], data['target_revision'],
+                                          source='owner_edit:' + request_id)
         if operation == 'skill.lifecycle':
             if set(data) != {'name', 'revision', 'action'}: raise ValueError('Inspect the current skill before changing its state.')
             return engine.skills.lifecycle(data['name'], data['revision'], data['action'])
