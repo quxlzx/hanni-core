@@ -1,0 +1,39 @@
+name: dec20r3 death probe (disposable)
+
+on:
+  push:
+    branches: [ w-death-probe ]
+
+jobs:
+  death:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          "$VENVBIN/python" -m pip install --upgrade pip
+          "$VENVBIN/python" -m pip install -e ".[dev]"
+      - name: Real process interruption x10 (writes 1/2/3)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          "$VENVBIN/python" scripts/dec20r3_death_probe.py 10
+      - name: Torn-read frequency probe (5ms window x15)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          "$VENVBIN/python" scripts/dec20r5_torn_read_probe.py --self-test
+          TEAR_WINDOW_MS=5 "$VENVBIN/python" scripts/dec20r5_torn_read_probe.py 15
