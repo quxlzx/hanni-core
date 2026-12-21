@@ -1255,6 +1255,55 @@ def test_r5_marker_failure_refuses_dispatch(tmp_path, monkeypatch):
         store.close()
 
 
+def test_r6_get_shares_one_snapshot_with_usage(tmp_path):
+    # R6 item 1 · H54: task row, actions and usage must come from ONE
+    # read snapshot. A writer on a second connection settling an
+    # action, recording the final cost and clearing pending between
+    # the reader's action scan and its usage scan must never yield a
+    # response pairing final tokens with action references the same
+    # response shows as absent.
+    db = tmp_path / 'tasks.sqlite3'
+    reader = TaskStore(db)
+    writer = TaskStore(db)
+    try:
+        task = reader.submit('r6-task', {
+            'origin': 'hanni', 'prompt': 'p', 'context': {}, 'windows_tools': []})
+        reader.mark_usage_pending(task['id'], 0)
+        reader.record_usage(task['id'], 0, 1, tokens=20)
+        injected = [False]
+        real_totals = TaskStore.usage_totals
+
+        def _inject_before_usage(self, task_id):
+            # Fires after get() scanned actions but before usage reads.
+            if self is reader and not injected[0]:
+                injected[0] = True
+                action = writer.request_action(task['id'], 'call-1',
+                                               {'name': 'session_search', 'target': 'local',
+                                                'hash': 'h', 'remote': {}, 'schema': {}},
+                                               {'query': 'x'})
+                writer.settle(action['id'], 'dispatching')
+                writer.settle(action['id'], 'fulfilled', {'ok': True})
+                writer.record_usage(task['id'], 0, 2, tokens=15, actions=[action['id']])
+                writer.clear_usage_pending(task['id'])
+            return real_totals(self, task_id)
+        TaskStore.usage_totals = _inject_before_usage
+        try:
+            seen = reader.get(task['id'])
+        finally:
+            TaskStore.usage_totals = real_totals
+        fulfilled = {a['id'] for a in seen['actions'] if a['state'] == 'fulfilled'}
+        # Coherence rule: every action reference in the ledger must
+        # resolve to a fulfilled action inside the same response.
+        for referenced in seen['usage']['actions']:
+            assert referenced in fulfilled, (referenced, seen['actions'], seen['usage'])
+        if seen['usage']['incomplete'] is False:
+            assert seen['usage']['requests'] == len(
+                [a for a in seen['actions']]), (seen['usage'], seen['actions'])
+    finally:
+        reader.close()
+        writer.close()
+
+
 @pytest.mark.parametrize('faults', [0, 1, 2, 3, 4, 5])
 def test_dec20r2_write_faults_reconcile_or_mark_incomplete(tmp_path, monkeypatch, faults):
     _dec20r2_fault_case(tmp_path, monkeypatch, faults)

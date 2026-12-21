@@ -121,15 +121,31 @@ class TaskStore:
 
     def get(self, task_id):
         with self.lock:
-            row = self.db.execute('SELECT payload,key FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None:
-                raise KeyError('Task not found.')
-            task = json.loads(row[0])
-            task['key'] = row[1]
-            task['actions'] = [json.loads(r[0]) for r in self.db.execute('SELECT payload FROM actions WHERE task=?', (task_id,))]
-            # Dec-20 · H51: derived at read time from the usage ledger;
-            # _save strips it, so totals always reconcile with records.
-            task['usage'] = self.usage_totals(task_id)
+            # H54: the task row, its actions and the derived usage view
+            # must come from ONE read snapshot. Without it, a writer on
+            # another connection can settle an action and reconcile the
+            # ledger between scans, and a response pairs final tokens
+            # with action references the same response shows as absent.
+            # Callers already inside a transaction keep theirs.
+            nested = self.db.in_transaction
+            if not nested:
+                self.db.execute('BEGIN')
+            try:
+                row = self.db.execute('SELECT payload,key FROM tasks WHERE id=?', (task_id,)).fetchone()
+                if row is None:
+                    raise KeyError('Task not found.')
+                task = json.loads(row[0])
+                task['key'] = row[1]
+                task['actions'] = [json.loads(r[0]) for r in self.db.execute('SELECT payload FROM actions WHERE task=?', (task_id,))]
+                # Dec-20 · H51: derived at read time from the usage ledger;
+                # _save strips it, so totals always reconcile with records.
+                task['usage'] = self.usage_totals(task_id)
+                if not nested:
+                    self.db.commit()
+            except BaseException:
+                if not nested:
+                    self.db.rollback()
+                raise
             return task
 
     def mark_usage_pending(self, task_id, attempt):
