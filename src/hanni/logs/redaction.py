@@ -26,6 +26,35 @@ _registry: dict[str, str] = {}  # name -> value
 _registry_revision = 0
 
 _THREE_SEGMENT_TOKEN = re.compile(r"[\w-]{24,}\.[\w-]{6}\.[\w-]{27,}")
+# The unbounded-quantifier pattern above is kept only as the semantic
+# reference for the linear scanner below (fuzz-tested against it). It costs
+# O(n^2) on long token-free runs — a 100 KB journal entry stalled for tens
+# of seconds, and the loop checkpoints every turn — so redaction uses the
+# anchored middle segment instead: same matches, linear cost.
+_MIDDLE_DOT_SEGMENT = re.compile(r"\.([\w-]{6})\.")
+_WORD_CHARS = set('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-')
+
+
+def _redact_three_segment(text: str) -> str:
+    parts = []
+    cursor = 0
+    for match in _MIDDLE_DOT_SEGMENT.finditer(text):
+        if match.start() < cursor:
+            continue  # middle segment overlapped a previous match's dots
+        first_end = match.start()
+        second_start = match.end() - 1
+        first = first_end - 1
+        while first >= 0 and text[first] in _WORD_CHARS:
+            first -= 1
+        second_end = second_start + 7
+        while second_end < len(text) and text[second_end] in _WORD_CHARS:
+            second_end += 1
+        if first_end - (first + 1) >= 24 and second_end - (second_start + 1) >= 27:
+            parts.append(text[cursor:first + 1])
+            parts.append('[REDACTED:token]')
+            cursor = second_end
+    parts.append(text[cursor:])
+    return ''.join(parts)
 _BEARER = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*")
 _KEY_VALUE = re.compile(
     r"(?i)\b(token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization)\b"
@@ -72,7 +101,7 @@ def redact_text(text: str) -> str:
     for name, value in items:
         if value in text:
             text = text.replace(value, f"[REDACTED:{name}]")
-    text = _THREE_SEGMENT_TOKEN.sub("[REDACTED:token]", text)
+    text = _redact_three_segment(text)
     text = _BEARER.sub("Bearer [REDACTED]", text)
     text = _KEY_VALUE.sub(lambda m: m.group(0) if m.group(4).lower() == "bearer" else f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED]", text)
     return text

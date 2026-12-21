@@ -72,11 +72,18 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
           "$VENVBIN/python" scripts/test_assistant_harness.py --coverage --output .pytest-work/assistant-harness/ci
 
+      - name: First-failure evidence
+        if: always()
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then VENVBIN=.venv/Scripts; else VENVBIN=.venv/bin; fi
+          "$VENVBIN/python" scripts/ci_first_failure.py .pytest-work/assistant-harness/ci || true
+
       - name: Retain assistant harness evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: assistant-harness-${{ matrix.os }}-${{ matrix.python-version }}
+          name: assistant-harness-${{ matrix.os }}-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
           path: .pytest-work/assistant-harness/ci
           include-hidden-files: true
 

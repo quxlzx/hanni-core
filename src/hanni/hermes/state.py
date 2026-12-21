@@ -21,6 +21,15 @@ class Conflict(ValueError):
     pass
 
 
+class CheckpointRefused(Conflict):
+    """A checkpoint write was refused because the task is already terminal.
+
+    Distinct from invalid checkpoint data (a plain ValueError): this refusal
+    means the writer lost the right to persist, and callers should stop and
+    preserve the last valid checkpoint rather than retry or re-report state.
+    """
+
+
 class TaskStore:
     def __init__(self, path, *, recover=False):
         self.path = Path(path)
@@ -31,6 +40,21 @@ class TaskStore:
         self.db.execute('CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, key TEXT UNIQUE, hash TEXT, payload TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS actions(id TEXT PRIMARY KEY, task TEXT, payload TEXT)')
         self.db.execute('CREATE TABLE IF NOT EXISTS checkpoints(task TEXT PRIMARY KEY, payload TEXT NOT NULL, updated REAL NOT NULL)')
+        # Dec-20 · H51: a narrow ledger of completed provider cost. It is
+        # written independently of task state, so an explicitly cancelled
+        # task still reconciles spend and settled action references. It
+        # never stores claims, drafts or state transitions.
+        self.db.execute('CREATE TABLE IF NOT EXISTS usage(id TEXT PRIMARY KEY, task TEXT, payload TEXT)')
+        # H53: ledger reads are per-task; an unindexed scan is 2-3 orders
+        # of magnitude slower at 50k rows. IF NOT EXISTS also upgrades
+        # databases created before the index existed.
+        self.db.execute('CREATE INDEX IF NOT EXISTS usage_task ON usage(task)')
+        # Dec-20 R3 · H51: a per-attempt pending marker, set before the
+        # first provider dispatch and cleared only when the persisted
+        # ledger rows reconcile with the requests the run performed.
+        # While it stands, readers are told the token subtotal is known
+        # incomplete instead of silently cheap. Never touches task state.
+        self.db.execute('CREATE TABLE IF NOT EXISTS usage_pending(task TEXT, attempt INTEGER, payload TEXT, PRIMARY KEY(task,attempt))')
         self.db.commit()
         if recover:
             with self.transaction():
@@ -61,6 +85,7 @@ class TaskStore:
                 raise
 
     def _save(self, task):
+        task.pop('usage', None)  # derived from the ledger at read time only
         task['updated'] = time.time()
         self.db.execute('UPDATE tasks SET payload=? WHERE id=?', (json.dumps(task), task['id']))
 
@@ -96,13 +121,123 @@ class TaskStore:
 
     def get(self, task_id):
         with self.lock:
-            row = self.db.execute('SELECT payload,key FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if row is None:
-                raise KeyError('Task not found.')
-            task = json.loads(row[0])
-            task['key'] = row[1]
-            task['actions'] = [json.loads(r[0]) for r in self.db.execute('SELECT payload FROM actions WHERE task=?', (task_id,))]
+            # H54: the task row, its actions and the derived usage view
+            # must come from ONE read snapshot. Without it, a writer on
+            # another connection can settle an action and reconcile the
+            # ledger between scans, and a response pairs final tokens
+            # with action references the same response shows as absent.
+            # Callers already inside a transaction keep theirs.
+            nested = self.db.in_transaction
+            if not nested:
+                self.db.execute('BEGIN')
+            try:
+                row = self.db.execute('SELECT payload,key FROM tasks WHERE id=?', (task_id,)).fetchone()
+                if row is None:
+                    raise KeyError('Task not found.')
+                task = json.loads(row[0])
+                task['key'] = row[1]
+                task['actions'] = [json.loads(r[0]) for r in self.db.execute('SELECT payload FROM actions WHERE task=?', (task_id,))]
+                # Dec-20 · H51: derived at read time from the usage ledger;
+                # _save strips it, so totals always reconcile with records.
+                task['usage'] = self.usage_totals(task_id)
+                if not nested:
+                    self.db.commit()
+            except BaseException:
+                if not nested:
+                    self.db.rollback()
+                raise
             return task
+
+    def mark_usage_pending(self, task_id, attempt):
+        # Set before the first provider dispatch of an attempt.
+        for retry in range(5):
+            try:
+                with self.transaction():
+                    self.db.execute('INSERT OR REPLACE INTO usage_pending VALUES(?,?,?)',
+                                    (task_id, attempt, json.dumps({'marked': time.time()})))
+                return
+            except sqlite3.OperationalError:
+                if retry == 4:
+                    raise
+                time.sleep(0.05 * (retry + 1))
+
+    def clear_usage_pending(self, task_id, attempt=None):
+        with self.transaction():
+            if attempt is None:
+                self.db.execute('DELETE FROM usage_pending WHERE task=?', (task_id,))
+            else:
+                self.db.execute('DELETE FROM usage_pending WHERE task=? AND attempt=?', (task_id, attempt))
+
+    def pending_attempts(self, task_id):
+        with self.lock:
+            return [r[0] for r in self.db.execute(
+                'SELECT attempt FROM usage_pending WHERE task=? ORDER BY attempt', (task_id,))]
+
+    def record_usage(self, task_id, attempt, request, *, tokens=None, unknown=False, actions=None):
+        # One idempotent record per (task, attempt, logical provider
+        # request). Cost fields freeze at the first write: repeating the
+        # update may refresh action references but never re-charges.
+        # Ledger writes get bounded retries: they are evidence that must
+        # survive transient store contention on any platform.
+        for retry in range(5):
+            try:
+                return self._record_usage_once(task_id, attempt, request, tokens, unknown, actions)
+            except sqlite3.OperationalError:
+                if retry == 4:
+                    raise
+                time.sleep(0.05 * (retry + 1))
+
+    def _record_usage_once(self, task_id, attempt, request, tokens, unknown, actions):
+        key = digest(['usage', task_id, attempt, request])
+        payload = {'task': task_id, 'attempt': attempt, 'request': request, 'unknown': bool(unknown),
+                   'actions': sorted(set(actions or [])), 'recorded': time.time()}
+        with self.transaction():
+            existing = self.db.execute('SELECT payload FROM usage WHERE id=?', (key,)).fetchone()
+            if existing:
+                previous = json.loads(existing[0])
+                payload['tokens'] = previous.get('tokens')
+                payload['unknown'] = previous.get('unknown')
+                payload['actions'] = sorted(set(previous.get('actions', [])) | set(payload['actions']))
+                self.db.execute('UPDATE usage SET payload=? WHERE id=?', (json.dumps(payload), key))
+                return
+            payload['tokens'] = tokens if (tokens is None or (type(tokens) is int and tokens >= 0)) else None
+            if payload['tokens'] is None:
+                payload['unknown'] = True
+            self.db.execute('INSERT INTO usage VALUES(?,?,?)', (key, task_id, json.dumps(payload)))
+
+    def usage_records(self, task_id):
+        with self.lock:
+            rows = self.db.execute('SELECT payload FROM usage WHERE task=?', (task_id,)).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def usage_totals(self, task_id):
+        # R5 item 1: rows and markers must come from ONE read snapshot.
+        # A second connection committing between two independent SELECTs
+        # used to let a reader pair 20 tokens with a cleared marker —
+        # a false final total. Inside a transaction (nested) the outer
+        # snapshot already spans both reads; otherwise open a deferred
+        # one, which blocks no writer in WAL mode.
+        with self.lock:
+            nested = self.db.in_transaction
+            if not nested:
+                self.db.execute('BEGIN')
+            try:
+                records = self.usage_records(task_id)
+                pending = self.pending_attempts(task_id)
+                if not nested:
+                    self.db.commit()
+            except BaseException:
+                if not nested:
+                    self.db.rollback()
+                raise
+        tokens = sum(r['tokens'] or 0 for r in records)
+        unknown = sum(1 for r in records if r.get('unknown'))
+        actions = sorted({a for r in records for a in r.get('actions', [])})
+        # Shared reader rule (Dec-20 R3): task['usage'] is canonical for
+        # cost and settled action references. A pending attempt means
+        # the subtotal is a known lower bound, not the final cost.
+        return {'tokens': tokens, 'unknown_replies': unknown, 'requests': len(records),
+                'actions': actions, 'pending_attempts': pending, 'incomplete': bool(pending)}
 
     def list(self):
         with self.lock:
@@ -254,6 +389,14 @@ class TaskStore:
         if len(wire) > 2000000:
             raise ValueError('Working context exceeds checkpoint limit.')
         with self.transaction():
+            # A cancelled or otherwise terminal task has lost the right to
+            # write: the last valid checkpoint and its receipts survive, and
+            # late work from an in-flight worker surfaces as an error it stops on.
+            row = self.db.execute("SELECT json_extract(payload,'$.state') FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if row is None:
+                raise KeyError('Task not found.')
+            if row[0] in TERMINAL:
+                raise CheckpointRefused(f'Task is {row[0]}; checkpoint write refused to protect the last valid checkpoint.')
             self.db.execute('INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)', (task_id, wire, time.time()))
 
     def background_results(self, task_id):

@@ -31,6 +31,12 @@ class SkillStore:
                     PRIMARY KEY(query_key,name,task));
                 CREATE TABLE IF NOT EXISTS skill_sources(name TEXT PRIMARY KEY, repository TEXT, commit_sha TEXT,
                     source_path TEXT, content_sha256 TEXT, installed REAL);
+                CREATE TABLE IF NOT EXISTS proposal_sources(id TEXT PRIMARY KEY, proposal TEXT NOT NULL, task TEXT NOT NULL,
+                    request_excerpt TEXT, actions TEXT, fixtures TEXT, created REAL);
+                CREATE UNIQUE INDEX IF NOT EXISTS proposal_source_pair ON proposal_sources(proposal, task);
+                CREATE TABLE IF NOT EXISTS skill_replays(id TEXT PRIMARY KEY, proposal TEXT NOT NULL, fingerprint TEXT,
+                    active_revision TEXT, case_hash TEXT, catalog_hash TEXT, matcher_version TEXT, verdict TEXT,
+                    detail TEXT, elapsed REAL, config TEXT, created REAL);
             ''')
 
     @contextmanager
@@ -228,6 +234,14 @@ class SkillStore:
     def save(self, *, source='agent_tool', **payload):
         with self._db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if isinstance(source, str) and source.startswith('task:'):
+                # HANNI-04: a blocked proposal must not be silently converted
+                # into a direct agent write. Owner saves are untouched.
+                document = {**payload, 'absorbs': []}
+                fingerprint = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
+                if db.execute("SELECT 1 FROM skill_proposals WHERE fingerprint=? AND status='rejected'",
+                              (fingerprint,)).fetchone():
+                    raise ValueError('The owner rejected this exact change. An agent cannot re-apply it as a direct save.')
             return self._save(db, payload, source=source)
 
     def install_package(self, payload, resources, provenance):
@@ -251,7 +265,22 @@ class SkillStore:
             result['message'] = 'Skill package installed. No downloaded scripts or installers were executed. Load with skill_read and check required tools before use.'
             return result
 
-    def stage(self, payload, *, source='agent_tool', absorbs=None, replaces=None):
+    PAYLOAD_KEYS = {'name', 'description', 'instructions', 'triggers', 'verification', 'correction', 'expected_revision'}
+
+    def stage(self, payload, *, source='agent_tool', absorbs=None, replaces=None, evidence=None):
+        # HANNI-04: a proposal may never carry its own verification flag or
+        # unknown fields; evidence is bound from trusted runtime state.
+        if not isinstance(payload, dict) or not set(payload) <= self.PAYLOAD_KEYS:
+            raise ValueError('A proposal contains unknown or self-asserted fields.')
+        if evidence is not None and (not isinstance(evidence, dict) or not isinstance(evidence.get('task'), str)
+                                     or not isinstance(evidence.get('actions', []), list)
+                                     or any(type(a) is not str for a in evidence.get('actions', []))):
+            raise ValueError('Evidence must name the owning task and its action references.')
+        fixtures = (evidence or {}).get('fixtures') or []
+        if not isinstance(fixtures, list) or len(fixtures) > 12 or any(
+                not isinstance(c, dict) or set(c) != {'request', 'expect'} or not isinstance(c['request'], str)
+                or not 1 <= len(c['request']) <= 300 or c['expect'] not in {'hit', 'miss'} for c in fixtures):
+            raise ValueError('Fixtures are bounded request/expect pairs; failed examples may be test cases, never verified successes.')
         raw = self.render(**payload)
         try: before = self._read(payload['name'], archived=True)
         except ValueError: before = {'revision': '', 'content': ''}
@@ -287,7 +316,85 @@ class SkillStore:
                 db.execute("UPDATE skill_proposals SET status='superseded',updated=? WHERE id=?", (now, previous['id']))
                 self._event(db, payload['name'], 'superseded', previous['fingerprint'], source)
             if row['id'] == key: self._event(db, payload['name'], 'proposed', fingerprint, source)
+            if evidence:
+                # Idempotent per (proposal, source task): identical content
+                # from two tasks keeps one proposal and both evidence rows;
+                # retries create neither duplicate. Stored text is redacted
+                # so raw conversations, credentials and tool payloads never
+                # land in the evidence table.
+                from ..logs.redaction import redact_text
+                safe_fixtures = [{'request': redact_text(c['request']), 'expect': c['expect']} for c in fixtures]
+                db.execute('INSERT OR IGNORE INTO proposal_sources VALUES(?,?,?,?,?,?,?)',
+                           (uuid4().hex, row['id'], redact_text(evidence['task'])[:120],
+                            redact_text(evidence.get('request_excerpt') or '')[:300],
+                            json.dumps(sorted(set(evidence.get('actions') or []))[:50]),
+                            json.dumps(safe_fixtures), time.time()))
             return self._proposal(row)
+
+    def proposal(self, proposal_id):
+        with self._db() as db:
+            row = db.execute('SELECT * FROM skill_proposals WHERE id=?', (proposal_id,)).fetchone()
+        if not row:
+            raise ValueError('Proposal not found.')
+        return self._proposal(row)
+
+    def proposal_sources(self, proposal_id):
+        with self._db() as db:
+            return [{'task': r['task'], 'request_excerpt': r['request_excerpt'],
+                     'actions': json.loads(r['actions'] or '[]'), 'fixtures': json.loads(r['fixtures'] or '[]'),
+                     'created': r['created']}
+                    for r in db.execute('SELECT * FROM proposal_sources WHERE proposal=? ORDER BY created', (proposal_id,))]
+
+    def check_state(self, proposal_id):
+        # Owner-facing verdict for the Skills dashboard: the same bindings the
+        # acceptance gate enforces, without the transaction.
+        from .skill_replay import case_hash, catalog_hash
+        from .skills import MATCHER_VERSION
+        with self._db() as db:
+            row = db.execute('SELECT * FROM skill_proposals WHERE id=?', (proposal_id,)).fetchone()
+            if not row: return {'bound': False, 'status': 'unknown'}
+            document = json.loads(row['payload'])
+            fixtures = self._fixtures(db, row['id'], document['name'])
+            replay = db.execute('SELECT * FROM skill_replays WHERE proposal=? ORDER BY created DESC LIMIT 1',
+                                (row['id'],)).fetchone()
+            if not replay:
+                return {'bound': bool(fixtures), 'verdict': None, 'stale': False,
+                        'status': 'checks_required' if fixtures else 'replay_not_applicable'}
+            try: live_revision = self._read(document['name'], archived=True)['revision']
+            except ValueError: live_revision = ''
+            live_catalog = self.catalog()
+            stale = (replay['fingerprint'] != row['fingerprint'] or replay['matcher_version'] != MATCHER_VERSION
+                     or replay['active_revision'] != live_revision
+                     or replay['case_hash'] != case_hash(fixtures)
+                     or replay['catalog_hash'] != catalog_hash(live_catalog))
+            detail = json.loads(replay['detail'] or '{}')
+            return {'bound': bool(fixtures), 'verdict': replay['verdict'], 'stale': stale,
+                    'status': 'stale' if stale else replay['verdict'],
+                    'reason': detail.get('reason'), 'elapsed': replay['elapsed'],
+                    'cases': detail.get('cases') or [], 'config': json.loads(replay['config'] or '{}')}
+
+    def record_replay(self, proposal_id, fingerprint, active_revision, case_hash, catalog_hash,
+                      matcher_version, verdict, detail, elapsed, config):
+        key = uuid4().hex
+        with self._db() as db:
+            db.execute('INSERT INTO skill_replays VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (key, proposal_id, fingerprint, active_revision, case_hash, catalog_hash,
+                        matcher_version, verdict, json.dumps(detail), elapsed, json.dumps(config), time.time()))
+        return {'id': key, 'proposal': proposal_id, 'verdict': verdict, 'fingerprint': fingerprint,
+                'active_revision': active_revision, 'case_hash': case_hash, 'catalog_hash': catalog_hash,
+                'matcher_version': matcher_version, **detail}
+
+    def latest_replay(self, proposal_id):
+        with self._db() as db:
+            row = db.execute('SELECT * FROM skill_replays WHERE proposal=? ORDER BY created DESC LIMIT 1',
+                             (proposal_id,)).fetchone()
+        if not row:
+            return None
+        return {'id': row['id'], 'fingerprint': row['fingerprint'], 'active_revision': row['active_revision'],
+                'case_hash': row['case_hash'], 'catalog_hash': row['catalog_hash'],
+                'matcher_version': row['matcher_version'], 'verdict': row['verdict'],
+                'detail': json.loads(row['detail'] or '{}'), 'elapsed': row['elapsed'],
+                'config': json.loads(row['config'] or '{}'), 'created': row['created']}
 
     @staticmethod
     def _proposal(row):
@@ -311,6 +418,11 @@ class SkillStore:
             if row['status'] != 'pending': raise ValueError('This proposal has already been reviewed.')
             payload = json.loads(row['payload'])
             if action == 'accept':
+                # HANNI-04: acceptance requires a passing replay bound to
+                # this exact proposal fingerprint, baseline revision, case
+                # set, catalog and matcher version. Stale or blocked replays
+                # refuse; a stale browser tab cannot bypass the gate.
+                self._acceptance_gate(db, row, payload)
                 absorbs = payload.pop('absorbs')
                 for target in absorbs:
                     skill = self._managed(target['name'], target['revision'])
@@ -374,6 +486,66 @@ class SkillStore:
         skill = next(s for s in self.inventory() if s['name'] == name)
         return {**row, 'description': meta.get('description', ''), 'triggers': skill['triggers'],
                 'instructions': row['content'][front.end():].strip() if front else row['content'], 'history': history}
+
+    def _fixtures(self, db, proposal_id, target):
+        cases, seen = [], set()
+        for row in db.execute('SELECT fixtures FROM proposal_sources WHERE proposal=? ORDER BY created', (proposal_id,)):
+            for case in json.loads(row['fixtures'] or '[]'):
+                if case['request'] not in seen:
+                    seen.add(case['request']); cases.append({'request': case['request'], 'expect': case['expect'], 'target': target})
+        return cases
+
+    def _acceptance_gate(self, db, row, payload):
+        from .skill_replay import case_hash, catalog_hash
+        from .skills import MATCHER_VERSION
+        document = json.loads(row['payload'])
+        fixtures = self._fixtures(db, row['id'], document['name'])
+        # HANNI-04 proposals carry bound evidence sources; those must prove
+        # themselves by replay. Legacy owner-flow proposals without bound
+        # sources stay approvable but display as unverified.
+        if not fixtures:
+            return
+        replay = db.execute('SELECT * FROM skill_replays WHERE proposal=? ORDER BY created DESC LIMIT 1',
+                            (row['id'],)).fetchone()
+        if not replay:
+            raise ValueError('A passing replay is required before acceptance: run checks first.')
+        try: live_revision = self._read(document['name'], archived=True)['revision']
+        except ValueError: live_revision = ''
+        live_catalog = self.catalog()
+        if (replay['fingerprint'] != row['fingerprint'] or replay['matcher_version'] != MATCHER_VERSION
+                or replay['active_revision'] != live_revision
+                or replay['case_hash'] != case_hash(fixtures)
+                or replay['catalog_hash'] != catalog_hash(live_catalog)):
+            raise ValueError('Stale replay: the baseline, case set or catalog changed after the checks. Run them again.')
+        if replay['verdict'] != 'routing_verified_eligible':
+            detail = json.loads(replay['detail'] or '{}')
+            raise ValueError(f'This proposal is not eligible for replay-based approval ({replay["verdict"]}: '
+                             f'{detail.get("reason") or "see checks"}).')
+
+    def rollback(self, name, expected_revision, target_revision, *, source='owner'):
+        if not isinstance(source, str) or source.startswith('task:'):
+            raise ValueError('Only the owner can roll back a skill revision.')
+        import yaml as _yaml
+        from .skills import FRONT
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            try: current = self._read(name, archived=True)
+            except ValueError: raise ValueError('Only learned skills can be rolled back.')
+            if expected_revision != current['revision']: raise ValueError('Skill changed. Read its current revision before rolling back.')
+            revision = db.execute('SELECT * FROM revisions WHERE name=? AND revision=?', (name, target_revision)).fetchone()
+            if not revision: raise ValueError('That revision does not exist for this skill.')
+            content = revision['content'] or ''
+            match = re.match(FRONT, content)
+            meta = _yaml.safe_load(match.group(1)) if match else {}
+            triggers = ((meta.get('metadata') or {}).get('hanni') or {}).get('triggers') or []
+            payload = {'name': name, 'description': str(meta.get('description') or '')[:500],
+                       'instructions': (content[match.end():] if match else content)[:20000],
+                       'triggers': [str(t)[:100] for t in triggers][:12] or [name],
+                       'verification': revision['verification'] or 'Restored a previously accepted revision.',
+                       'correction': revision['correction'] or '', 'expected_revision': expected_revision}
+            saved = self._save(db, payload, source=source)
+            self._event(db, name, 'rolled_back', saved['data']['revision'], source)
+            return saved
 
     def journey(self, limit=100):
         with self._db() as db:

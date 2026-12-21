@@ -62,9 +62,10 @@ def test_unknown_local_cpu_resources_preserve_original_compatibility(tmp_path):
 def test_original_selected_guarded_paths_retain_receipts_readback_and_cleanup(tmp_path, identifier):
     cases = {c['id']: c for c in json.loads(INPUTS.read_text())['cases']}
     oracles = {o['id']: o for o in json.loads(ORACLES.read_text())['oracles']}
-    receipt = run_case(deepcopy(cases[identifier]), tmp_path / 'case')
+    receipt = run_case(deepcopy(cases[identifier]), tmp_path / 'case', diagnostics=(trace := {}))
     result = grade(receipt, oracles[identifier])
-    assert result['passed'], result
+    assert result['passed'], {'failed_checks': [c for c in result['checks'] if not c['passed']],
+                              'errors': trace.get('errors', {})}
     assert receipt['real_model'] is False and receipt['real_cluster'] is False
     for calls in receipt['provider_calls'].values():
         assert all((call['path'] == '/v1/chat/completions' and call['request_sha256'] for call in calls))

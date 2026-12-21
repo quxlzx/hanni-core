@@ -94,7 +94,9 @@ def test_multiple_rounds_and_multi_call_turn_keep_ids_results_and_order():
     dispatched = []
     runtime = ToolRuntime([capability()], lambda name, args, key: dispatched.append(key) or {'ok': True, 'data': args['value']})
     result = run(model, runtime.call)
-    assert dispatched == ['a', 'b', 'c'] and result['claims'] == 'Sum is 6'
+    # since the 2026-12-15 R2 review the action key is the durable operation
+    # ID, not the provider correlation ID; provider IDs stay on the transcript
+    assert len(set(dispatched)) == 3 and result['claims'] == 'Sum is 6'
     messages = model.requests[-1]
     for index, message in enumerate(messages):
         if message.get('tool_calls'):

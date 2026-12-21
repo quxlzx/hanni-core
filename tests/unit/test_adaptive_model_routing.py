@@ -1,6 +1,7 @@
 """Deterministic eligibility, evidence integrity and original-controller fallback."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
@@ -277,6 +278,13 @@ def test_local_full_weights_digest_changes_for_same_path_tensor_replacement(engi
     path.write_bytes(b'GGUF' + b'a' * 131072)
     before = engine._weights_identity(str(path))
     path.write_bytes(b'GGUF' + b'a' * 65536 + b'b' * 65536)
+    # The identity cache is keyed on (size, mtime_ns, ctime_ns, inode). Windows
+    # runners update NTFS mtime on a coarse clock tick, so a same-size rewrite
+    # performed within one tick looks like an untouched file; pin an explicit
+    # later timestamp so the replacement is deterministic on every OS instead
+    # of dependent on write timing.
+    later = (path.stat().st_atime_ns + 1_000_000_000, path.stat().st_mtime_ns + 1_000_000_000)
+    os.utime(path, ns=later)
     after = engine._weights_identity(str(path))
     assert before['sha256'] != after['sha256']
     assert engine._weights_identity(str(path)) == after

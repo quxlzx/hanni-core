@@ -90,9 +90,17 @@ class OriginalBackend:
         import os
         if hasattr(os, 'startfile'):
             stack.enter_context(patch.object(os, 'startfile', unavailable_popen))
-        import sounddevice
-        stack.enter_context(patch.object(sounddevice, 'InputStream', unavailable_popen))
-        stack.enter_context(patch.object(sounddevice, 'OutputStream', unavailable_popen))
+        try:
+            import sounddevice
+        except Exception:
+            # Headless Linux runners may lack the PortAudio library (OSError)
+            # or fail Pa_Initialize during import with PortAudioError when no
+            # audio server exists; the streams are conceptually unavailable
+            # there already — exactly the state this guard enforces.
+            sounddevice = None
+        if sounddevice is not None:
+            stack.enter_context(patch.object(sounddevice, 'InputStream', unavailable_popen))
+            stack.enter_context(patch.object(sounddevice, 'OutputStream', unavailable_popen))
         from hanni.dashboard.cluster import NODES
         compute_root = self.root / 'compute'
         compute_root.mkdir()

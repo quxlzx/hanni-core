@@ -28,7 +28,11 @@ def dependencies():
             values[name] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
     return values
 
-def await_condition(test, seconds=5):
+def await_condition(test, seconds=20):
+    # Observation gate, not a contract budget: it only waits for fixture
+    # effects (dispatch entered, queue admitted) to become visible. Loaded
+    # CI runners can take several seconds to schedule the first provider
+    # thread; patience here does not relax any queue/timeout contract.
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if test():

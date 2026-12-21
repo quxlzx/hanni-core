@@ -55,3 +55,16 @@ The native wrapper is unchanged; it loads the rebuilt frontend and repository ba
 | style.css | `56239e48e73c565b17bbbf815cbea8dd0110a727be102b72bff173a6f8de7c00` |
 
 Local raw evidence: `data/hanni-mcp-hub-review/m3-cycle-3-full-pytest.xml`, `browser-cycle-7/browser-result.json`, `live-controller-cycle-1/`, `native-cycle-2/` and `native-cycle-2-supplemental/`. These verification artifacts are retained locally; reproducible harnesses live under `scripts/mcp_hub_review` and `scripts/check_hanni_mcp_controller.py`.
+
+## SDK version boundary and widening criterion (2026-12-18)
+
+The dependency range is `mcp>=2.2,<2.4`: MCP SDK 2.4.0 (released 2026-12-18) regressed Windows streamable-HTTP session recovery — post-recovery tool calls fail there while reconnection and registry re-registration succeed. Matched ten-iteration probes on identical Windows runners: auto-resolved 2.4.0 failed 10/10; pinned 2.3.0 failed 0/10 for that fixture (PR #3 probe runs 50431098314 vs 50434657463). Linux is unaffected.
+
+Before widening the range:
+
+1. Keep the required Windows job on the supported range and record resolved SDK and Python versions in CI evidence.
+2. Trial the proposed SDK only in a disposable branch probe with identical source, fixtures and timeouts.
+3. Require 20 consecutive successful Windows recovery cycles plus the Linux control.
+4. Keep a failure log with stage, elapsed time and SDK version. Never log authorization headers.
+
+The recovery fixture now mints per-process generation markers and per-execution sequence numbers, so a widened run must also prove every recovered payload is fresh (contiguous sequence ledger, no replay of lost responses).
